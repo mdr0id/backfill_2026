@@ -1,0 +1,301 @@
+/* Ethereum "Block with Receipts + debug_traces" filter for the wallet and token report.
+   Emits the same transfer, fee, supply, and admin rows as evm-report.py, one message per block, so the two
+   can be compared row for row in Postgres. What needs state reads stays with evm-report.py: status rows,
+   balance_verified, symbol_flags, and the USDT owner behind Issue and Redeem (account is null there).
+   Every block gets a message, rows or not, with its hash, parent hash, and payload counts, so Postgres
+   can show that no block was skipped and that each block's payload was complete. */
+const CHAIN = "ethereum";
+const SOURCE = "Quicknode Streams";
+const ZERO = "0x" + "0".repeat(40);
+const WALLETS = new Set([
+  /* The wallets to report on, lowercase, one address string per line, for example "0x1234...abcd", */
+]);
+/* Tokens whose every mint, burn, and admin event to report. zeroIsHolder: the token credits the zero address
+   on a Transfer to it instead of burning, so those Transfers are sent_to_zero (evm-report.py judges this from the
+   zero address's balance). wrapped: Deposit and Withdrawal mint and burn it. */
+const TOKENS = {
+  "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": {symbol: "USDC", decimals: 6},
+  "0xdac17f958d2ee523a2206206994597c13d831ec7": {symbol: "USDT", decimals: 6, zeroIsHolder: true},
+  "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": {symbol: "WETH", decimals: 18, zeroIsHolder: true, wrapped: true},
+  "0x6c3ea9036406852006290770bedfcaba0e23a0e8": {symbol: "PYUSD", decimals: 6},
+};
+
+const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const TRANSFER_SINGLE = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
+const TRANSFER_BATCH = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb";
+const DEPOSIT = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
+const WITHDRAWAL = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
+const ISSUE = "0xcb8241adb0c3fdb35b70c24ce35c5eb0c17af7431c99f827d44a445ca624176a";
+const REDEEM = "0x702d5967f45f6513a38ffc42d6ba9bf230bd40e8f53b16363c7eb4fd2deb9a44";
+const DESTROYED = "0x61e6e66b0d6339b2980aecc6ccc0039736791f0ccde9ed512e789a7fbdd698c6";
+const EVENTS = {[TRANSFER]: "Transfer", [TRANSFER_SINGLE]: "TransferSingle", [TRANSFER_BATCH]: "TransferBatch",
+  [DEPOSIT]: "Deposit", [WITHDRAWAL]: "Withdrawal", [ISSUE]: "Issue", [REDEEM]: "Redeem", [DESTROYED]: "DestroyedBlackFunds"};
+/* Admin events: [event name, action]; see evm-report.py for each signature. */
+const ADMIN_EVENTS = {
+  "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0": ["OwnershipTransferred", "ownership_transferred"],
+  "0x7e644d79422f17c01e4894b5f4f588d331ebfa28653d42ae832dc59e38c9798f": ["AdminChanged", "proxy_admin_changed"],
+  "0xbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b": ["Upgraded", "implementation_upgraded"],
+  "0x62e78cea01bee320cd4e420270b5ea74000d11b0c9f74754ebdbfc544b05a258": ["Paused", "paused"],
+  "0x5db9ee0a495bf2e6ff9c91a7834c1ba4fdd244a5e8aa4e537bd38aeae4b073aa": ["Unpaused", "unpaused"],
+  "0x6985a02210a168e66602d3235cb6db0e70f92b3ba4d376a33c0f3d9434bff625": ["Pause", "paused"],
+  "0x7805862f689e2f13df9f062ff482ad3ad112aca9e0847911ed832e158c525b33": ["Unpause", "unpaused"],
+  "0xffa4e6181777692565cf28528fc88fd1516ea86b56da075235fa575af6a4b855": ["Blacklisted", "blacklisted"],
+  "0x117e3210bb9aa7d9baff172026820255c6f6c30ba8999d1c2fd88e2848137c4e": ["UnBlacklisted", "unblacklisted"],
+  "0x42e160154868087d6bfdc0ca23d96a1c1cfa32f1b72ba9ba27b69b98a0d819dc": ["AddedBlackList", "blacklisted"],
+  "0xd7e9ec6e6ecd65492dce6bf513cd6867560d49544421d0783ddf06e76c24470c": ["RemovedBlackList", "unblacklisted"],
+  "0x90811a8edd3b3c17eeaefffc17f639cc69145d41a359c9843994dc2538203690": ["AddressFrozen", "frozen"],
+  "0xc3776b472ebf54114339eec9e4dc924e7ce307a97f5c1ee72b6d474e6e5e8b7c": ["AddressUnfrozen", "unfrozen"],
+  "0x1aa660498c83ea285bc55e4cfc00afcaa7120798db87b74f3c0d7c6e001bc392": ["FreezeAddress", "frozen"],
+  "0x150465b020dfc06a59269da94ed66db9b65a516cf4fdd5f583b0f12752339bbe": ["UnfreezeAddress", "unfrozen"],
+  "0xfc5960f1c5a5d2b60f031bf534af053b1bf7d9881989afaeb8b1d164db23aede": ["FrozenAddressWiped", "frozen_funds_wiped"],
+};
+const CALL_TYPES = new Set(["CALL", "CREATE", "CREATE2", "SELFDESTRUCT"]);
+
+function big(v) {
+  return v && v !== "0x" ? BigInt(v) : 0n;
+}
+
+function num(v) {
+  return Number(big(v));
+}
+
+function lower(a) {
+  return (a || "").toLowerCase();
+}
+
+function iso(ts) {
+  /* Same form as evm-report.py's datetime.isoformat(). */
+  return new Date(num(ts) * 1000).toISOString().replace(".000Z", "+00:00");
+}
+
+function scaled(amount, decimals) {
+  /* Same form as evm-report.py's Decimal(amount).scaleb(-decimals): trailing zeros kept. */
+  if (decimals === null || decimals === undefined) return null;
+  if (!decimals) return amount.toString();
+  const s = amount.toString().padStart(decimals + 1, "0");
+  return s.slice(0, -decimals) + "." + s.slice(-decimals);
+}
+
+function topicAddr(t) {
+  return "0x" + t.slice(-40).toLowerCase();
+}
+
+function wordAddr(w) {
+  return "0x" + w.toString(16).padStart(64, "0").slice(-40);
+}
+
+function logWords(data) {
+  const words = [];
+  for (let i = 2; i + 64 <= data.length; i += 64) words.push(BigInt("0x" + data.slice(i, i + 64)));
+  return words;
+}
+
+function shape(obj) {
+  /* Each key of obj with its type, and the length of arrays. */
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    out[k] = Array.isArray(v) ? `array(${v.length})` : v === null ? "null" : typeof v;
+  }
+  return out;
+}
+
+function main(stream) {
+  const items = Array.isArray(stream.data) ? stream.data : [stream.data];
+  if (!items.length) return null;
+  const blocks = [], rows = [];
+  for (const item of items) {
+    /* The payload holds the debug_traceBlock results under "trace"; "traces" is accepted too. */
+    const block = item.block, txs = block.transactions || [], receipts = item.receipts || [];
+    const traces = item.trace || item.traces || [];
+    const receiptOf = {}, frameOf = {};
+    for (const r of receipts) receiptOf[r.transactionHash] = r;
+    traces.forEach((t, i) => {
+      const hash = t.txHash || (txs[i] || {}).hash;
+      if (t.result) frameOf[hash] = t.result;
+    });
+    let untraced = 0, missingReceipts = 0;
+    for (const tx of txs) {
+      if (!receiptOf[tx.hash]) { missingReceipts++; continue; }
+      if (!frameOf[tx.hash]) untraced++;
+      rows.push(...parseTx(tx, receiptOf[tx.hash], frameOf[tx.hash], block));
+    }
+    rows.push(...withdrawalRows(block));
+    const entry = {block_number: num(block.number), block_hash: block.hash, parent_hash: block.parentHash,
+      timestamp_utc: iso(block.timestamp), transactions: txs.length, receipts: receipts.length,
+      traces: traces.length, untraced, missing_receipts: missingReceipts};
+    /* Where traces did not arrive, record what the payload held instead, so the cause shows in the table. */
+    if (untraced) {
+      entry.payload_keys = shape(item);
+      if (traces.length) entry.trace_sample = JSON.stringify(traces[0]).slice(0, 800);
+    }
+    blocks.push(entry);
+  }
+  return {from_block_number: blocks[0].block_number, to_block_number: blocks[blocks.length - 1].block_number, blocks, rows};
+}
+
+function parseTx(tx, receipt, frame, block) {
+  const input = tx.input || "0x";
+  const base = {chain: CHAIN, tx_hash: tx.hash, block_number: num(block.number), block_hash: block.hash,
+    timestamp_utc: iso(block.timestamp), success: num(receipt.status) === 1, sender: lower(tx.from),
+    to: tx.to ? lower(tx.to) : null, method_id: input.length >= 10 ? input.slice(0, 10) : null,
+    discovered_by: "stream", source: SOURCE};
+  /* Without a trace only the transaction's own value is seen; evm-report.py falls back the same way. */
+  const transfers = (frame ? callLegs(frame, [], []) : topLegs(tx, receipt)).map(leg => ({
+    record: "transfer", wallet: leg.wallet, ...base, direction: leg.direction, kind: "transfer", asset: "native",
+    standard: "native", symbol: "ETH", token_id: null, amount_base_units: leg.value.toString(),
+    amount: scaled(leg.value, 18), counterparty: leg.counterparty, via: leg.via, event: null, log_index: null,
+    trace_address: leg.path}));
+  const supply = [], admin = [];
+  for (const log of receipt.logs || []) {
+    if (log.removed) continue;
+    const asset = lower(log.address), token = TOKENS[asset], logIndex = num(log.logIndex);
+    const [event, moves] = logMoves(log, asset);
+    for (const m of moves) {
+      let kind = moveKind(m.from, m.to);
+      if (kind === "burn" && event === "Transfer" && m.from !== ZERO && token && token.zeroIsHolder) kind = "sent_to_zero";
+      const decimals = m.standard === "erc20" ? (token ? token.decimals : null) : 0;
+      const moved = {asset, standard: m.standard, symbol: token ? token.symbol : null,
+        token_id: m.tokenId === null ? null : m.tokenId.toString(), amount_base_units: m.amount.toString(),
+        amount: scaled(m.amount, decimals)};
+      /* spam_suspect: the token contract names itself as the sender, as fake airdrops do when they emit
+         Transfer events without moving balances (HYPER). A token paying out of its own balance sets it too,
+         so the row is flagged, not dropped; evm-report.py's balance_verified is what confirms it. */
+      const spamSuspect = m.from === asset;
+      for (const [direction, wallet, counterparty] of [["in", m.to, m.from], ["out", m.from, m.to]]) {
+        if (WALLETS.has(wallet)) {
+          transfers.push({record: "transfer", wallet, ...base, direction, kind: kind || "transfer", ...moved,
+            counterparty, via: "log", event, log_index: logIndex, trace_address: null, spam_suspect: spamSuspect});
+        }
+      }
+      if (token && kind) {
+        supply.push({record: "supply", chain: CHAIN, tx_hash: tx.hash, block_number: base.block_number,
+          block_hash: block.hash, log_index: logIndex, timestamp_utc: base.timestamp_utc, kind, ...moved,
+          account: (kind === "mint" ? m.to : m.from) || null, event, source: SOURCE});
+      }
+    }
+    /* Admin events of the listed tokens, and events about a wallet from any contract. Pauses of other tokens
+       a wallet moved are left to evm-report.py, since which tokens those are is only known over the window. */
+    const a = adminEvent(log);
+    const wallet = a && ([a.subject, a.previous].find(x => WALLETS.has(x)) || null);
+    if (a && (token || wallet)) {
+      admin.push({record: "admin", wallet, chain: CHAIN, tx_hash: tx.hash, block_number: base.block_number,
+        block_hash: block.hash, log_index: logIndex, timestamp_utc: base.timestamp_utc, contract: asset,
+        symbol: token ? token.symbol : null, event: a.event, action: a.action, subject: a.subject,
+        previous: a.previous, tx_from: base.sender, source: SOURCE});
+    }
+  }
+  /* A fee row for each wallet that sent the transaction or moved something in it. */
+  const payers = new Set(transfers.map(r => r.wallet));
+  if (WALLETS.has(base.sender)) payers.add(base.sender);
+  const fees = [...payers].map(wallet => feeRow(tx, receipt, block, base, wallet));
+  return [...transfers, ...fees, ...supply, ...admin];
+}
+
+function callLegs(frame, path, out) {
+  /* Native value moved to or from a wallet in a callTracer frame tree; a reverted frame moves nothing,
+     and neither do the frames under it. path lists the child call indexes down to the frame. */
+  if (frame.error) return out;
+  const value = big(frame.value);
+  if (value > 0n && CALL_TYPES.has(frame.type)) {
+    const from = lower(frame.from), to = lower(frame.to), via = path.length ? "internal_call" : "call";
+    if (WALLETS.has(to)) out.push({wallet: to, direction: "in", counterparty: from, value, via, path});
+    if (WALLETS.has(from)) out.push({wallet: from, direction: "out", counterparty: to, value, via, path});
+  }
+  (frame.calls || []).forEach((child, i) => callLegs(child, [...path, i], out));
+  return out;
+}
+
+function topLegs(tx, receipt) {
+  const value = big(tx.value);
+  if (value === 0n || num(receipt.status) !== 1) return [];
+  const from = lower(tx.from), to = lower(tx.to || receipt.contractAddress), legs = [];
+  if (WALLETS.has(to)) legs.push({wallet: to, direction: "in", counterparty: from, value, via: "call", path: []});
+  if (WALLETS.has(from)) legs.push({wallet: from, direction: "out", counterparty: to, value, via: "call", path: []});
+  return legs;
+}
+
+function logMoves(log, asset) {
+  /* The event name and {from, to, tokenId, amount, standard} for each movement a token log records.
+     USDT Issue and Redeem move the owner's balance, which the log does not name, so that side is null. */
+  const t = (log.topics || []).map(lower), w = logWords(log.data || "0x");
+  if (!t.length) return [null, []];
+  const token = TOKENS[asset] || {};
+  let moves = [];
+  if (t[0] === TRANSFER && t.length === 3 && w.length) {
+    moves = [{from: topicAddr(t[1]), to: topicAddr(t[2]), tokenId: null, amount: w[0], standard: "erc20"}];
+  } else if (t[0] === TRANSFER && t.length === 4) {
+    moves = [{from: topicAddr(t[1]), to: topicAddr(t[2]), tokenId: BigInt(t[3]), amount: 1n, standard: "erc721"}];
+  } else if (t[0] === TRANSFER_SINGLE && t.length === 4 && w.length >= 2) {
+    moves = [{from: topicAddr(t[2]), to: topicAddr(t[3]), tokenId: w[0], amount: w[1], standard: "erc1155"}];
+  } else if (t[0] === TRANSFER_BATCH && t.length === 4 && w.length >= 2) {
+    const idsAt = Number(w[0] / 32n), valuesAt = Number(w[1] / 32n);
+    if (w[idsAt] !== undefined && w[valuesAt] !== undefined) {
+      const ids = w.slice(idsAt + 1, idsAt + 1 + Number(w[idsAt]));
+      const values = w.slice(valuesAt + 1, valuesAt + 1 + Number(w[valuesAt]));
+      for (let i = 0; i < Math.min(ids.length, values.length); i++) {
+        moves.push({from: topicAddr(t[2]), to: topicAddr(t[3]), tokenId: ids[i], amount: values[i], standard: "erc1155"});
+      }
+    }
+  } else if ((t[0] === DEPOSIT || t[0] === WITHDRAWAL) && t.length === 2 && token.wrapped && w.length) {
+    /* Wrapping mints the token to the depositor and unwrapping burns it, with no Transfer event. */
+    const holder = topicAddr(t[1]);
+    moves = [t[0] === DEPOSIT ? {from: ZERO, to: holder, tokenId: null, amount: w[0], standard: "erc20"}
+                              : {from: holder, to: ZERO, tokenId: null, amount: w[0], standard: "erc20"}];
+  } else if ((t[0] === ISSUE || t[0] === REDEEM) && t.length === 1 && w.length) {
+    moves = [t[0] === ISSUE ? {from: ZERO, to: null, tokenId: null, amount: w[0], standard: "erc20"}
+                            : {from: null, to: ZERO, tokenId: null, amount: w[0], standard: "erc20"}];
+  } else if (t[0] === DESTROYED && t.length === 1 && w.length >= 2) {
+    /* USDT empties a blacklisted holder with no Transfer event. */
+    moves = [{from: wordAddr(w[0]), to: ZERO, tokenId: null, amount: w[1], standard: "erc20"}];
+  }
+  return [EVENTS[t[0]] || null, moves];
+}
+
+function moveKind(from, to) {
+  /* Burn first: USDT's DestroyedBlackFunds can empty the zero address itself. */
+  return to === ZERO ? "burn" : from === ZERO ? "mint" : null;
+}
+
+function adminEvent(log) {
+  /* subject is the address the action applies to (the account blacklisted or frozen, or the new owner,
+     proxy admin, or implementation); previous is the old owner or proxy admin. Either can sit in the
+     topics or the data, depending on whether the contract indexed it. */
+  const t = (log.topics || []).map(lower);
+  const known = t.length ? ADMIN_EVENTS[t[0]] : null;
+  if (!known) return null;
+  const [event, action] = known;
+  const addrs = [...t.slice(1).map(topicAddr), ...logWords(log.data || "0x").map(wordAddr)];
+  if (action === "paused" || action === "unpaused") return {event, action, subject: null, previous: null};
+  if (action === "ownership_transferred" || action === "proxy_admin_changed") {
+    return {event, action, subject: addrs[1] || null, previous: addrs[0] || null};
+  }
+  return {event, action, subject: addrs[0] || null, previous: null};
+}
+
+function feeRow(tx, receipt, block, base, wallet) {
+  /* Ethereum burns the base fee (EIP-1559) and the blob fee (EIP-4844). */
+  const gasUsed = big(receipt.gasUsed), price = big(receipt.effectiveGasPrice || tx.gasPrice);
+  const baseFee = big(block.baseFeePerGas), blob = big(receipt.blobGasUsed) * big(receipt.blobGasPrice);
+  const fee = gasUsed * price + blob;
+  return {record: "fee", wallet, ...base, payer: base.sender, fee_wei: fee.toString(), fee: scaled(fee, 18),
+    fee_symbol: "ETH", fee_detail: {gas_used: Number(gasUsed), effective_gas_price: Number(price),
+      base_fee_per_gas: Number(baseFee), burnt_wei: (gasUsed * baseFee + blob).toString(),
+      priority_wei: (gasUsed * (price - baseFee)).toString(), blob_fee_wei: blob.toString(), l1_fee_wei: "0",
+      tx_type: num(tx.type), fee_currency: null}};
+}
+
+function withdrawalRows(block) {
+  const rows = [];
+  for (const w of block.withdrawals || []) {
+    const wallet = lower(w.address);
+    if (!WALLETS.has(wallet)) continue;
+    const amount = big(w.amount) * 1000000000n;  /* gwei to wei */
+    rows.push({record: "transfer", wallet, chain: CHAIN, tx_hash: null, block_number: num(block.number),
+      block_hash: block.hash, timestamp_utc: iso(block.timestamp), success: true, sender: null, to: wallet,
+      method_id: null, discovered_by: "stream", source: SOURCE, direction: "in", kind: "withdrawal",
+      asset: "native", standard: "native", symbol: "ETH", token_id: null, amount_base_units: amount.toString(),
+      amount: scaled(amount, 18), counterparty: null, via: "beacon_withdrawal", event: null, log_index: null,
+      trace_address: null, withdrawal_index: num(w.index)});
+  }
+  return rows;
+}
