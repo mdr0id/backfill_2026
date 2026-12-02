@@ -64,4 +64,4 @@ With Streams, these checks take a fixed number of reads per wallet and token at 
 
 ## Configuration
 
-The wallet lists in the filters and SQL queries are empty placeholders. The scripts read their endpoints from `QN_APTOS_URL` and `QN_EVM_URL`. The repo holds no endpoint URLs, keys, or credentials, so keep them out of commits.
+The wallet lists in the filters and SQL queries are empty placeholders. The scripts read their endpoints from `QN_APTOS_URL` and `QN_EVM_URL`.
