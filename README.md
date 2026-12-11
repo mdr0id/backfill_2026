@@ -42,10 +42,8 @@ backfill_2026/
 │   └── compare-aptos.py          Compares stream rows with aptos-report.py rows
 ├── avalanche/
 │   ├── README.md                 Uses the evm/ scripts; what differs on Avalanche; stream filter and its checks
-│   ├── avalanche-stream-filter.js
-│   │                             Streams filter (Block with Receipts + debug_trace)
-│   └── AVALANCHE_MAINNET-BLOCK_WITH_RECEIPTS_DEBUG_TRACE-101100318.json
-│                                 Run test output for block 101100318 (Check 1)
+│   └── avalanche-stream-filter.js
+│                                 Streams filter (Block with Receipts + debug_trace)
 ├── bnb/
 │   ├── README.md                 Rows, staking, fees, spam tokens, admin state, Streams setup, SQL Explorer, tests and results
 │   ├── bnb-report.py             RPC report: wallets (--address) and token supply (--supply-tokens)
@@ -53,11 +51,7 @@ backfill_2026/
 │   ├── bnb-stream-filter.js      Streams filter (Block with Receipts + debug_trace)
 │   ├── bnb-sql-explorer.sql      SQL Explorer queries for the same rows, staking included
 │   ├── compare-bnb.py            Compares stream rows with bnb-report.py and bnb-admin-state.py rows
-│   ├── find-test-wallets.py      Finds public wallets with recent staking activity for the tests
-│   ├── BNBCHAIN_MAINNET-BLOCK_WITH_RECEIPTS_DEBUG_TRACE-130552374.json
-│   │                             The filter's Run test output for block 130552374 (stream test S2, a USD1 freeze)
-│   └── BNBCHAIN_MAINNET-BLOCK_WITH_RECEIPTS_DEBUG_TRACE-90773092.json
-│                                 The filter's Run test output for block 90773092 (stream test S3, a USD1 upgrade)
+│   └── find-test-wallets.py      Finds public wallets with recent staking activity for the tests
 ├── celo/
 │   ├── README.md                 Uses the evm/ scripts; CELO token, fees paid in tokens; stream filter and its checks
 │   └── celo-stream-filter.js     Streams filter (Block with Receipts + debug_trace)

@@ -8,7 +8,6 @@ Avalanche C-Chain is EVM-compatible, so it uses the same RPC scripts as Ethereum
 | `../evm/evm-admin-state.py` | Quicknode RPC. Follows each token's owner, proxy slots, paused flag, and holder flags over the window. |
 | `avalanche-stream-filter.js` | Quicknode Streams filter on the Block with Receipts + debug_trace dataset. Writes the same transfer, fee, supply, and admin rows as `evm-report.py`. Built December 10, 2026; passed all three Checks below on December 11, 2026. |
 | `../evm/compare-evm.py` | Compares the stream's rows with `evm-report.py`'s, block by block and row by row, after checking that the stream holds exactly the RPC runs' blocks. |
-| `AVALANCHE_MAINNET-BLOCK_WITH_RECEIPTS_DEBUG_TRACE-101100318.json` | The Ethereum filter's Run test output on block 101100318 (Check 1). |
 
 ## Run (RPC)
 
@@ -53,7 +52,7 @@ No admin event happened in Check 3's window, so the filter's admin rows (blackli
 
 ### Check 1: payload (passed)
 
-The file in this folder is the Ethereum filter's Run test output on block 101100318, with `WALLETS` empty. Its block entry shows 2 transactions, 2 receipts, and 2 traces, with `untraced` 0 and `missing_receipts` 0: the Avalanche payload arrives with the same keys (`block`, `receipts`, `trace`) as Ethereum's, and a callTracer trace for every transaction.
+The Ethereum filter's Run test on block 101100318, with `WALLETS` empty, gave a block entry with 2 transactions, 2 receipts, and 2 traces, with `untraced` 0 and `missing_receipts` 0: the Avalanche payload arrives with the same keys (`block`, `receipts`, `trace`) as Ethereum's, and a callTracer trace for every transaction.
 
 ### Check 2: Run test on a known transaction (passed)
 
