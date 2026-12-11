@@ -10,10 +10,13 @@ The wallet and token report for BNB Smart Chain, with the checks specific to it:
 | `bnb-report.py` | Quicknode RPC. Finds one wallet's or token's activity without scanning the chain, and reads native staking positions. |
 | `bnb-admin-state.py` | Quicknode RPC. Follows each token's admin state over the window and finds the blocks where it changed. |
 | `bnb-stream-filter.js` | Quicknode Streams filter. Reads every block once and writes the same transfer, fee, supply, admin, and staking rows, plus the calls that can carry an admin change. |
+| `bnb-sql-explorer.sql` | Quicknode SQL Explorer queries over indexed BNB Smart Chain tables, for the same transfer, fee, supply, admin, and staking rows. |
 | `compare-bnb.py` | Compares the stream's rows with `bnb-report.py`'s and `bnb-admin-state.py`'s over the same blocks, block by block and row by row, after checking that each RPC file is a complete run for the wallet it is paired with. |
 | `find-test-wallets.py` | Finds wallets with recent StakeHub activity for the staking tests, and prints the `bnb-report.py` command for each. |
 
-The folder is self-contained. `bnb-report.py` uses the same method, row format, and reconciliations as `evm/evm-report.py`, without the parts that only apply to Ethereum, and `bnb-admin-state.py` matches `evm/evm-admin-state.py`. `bnb-stream-filter.js` and `compare-bnb.py` follow `evm/evm-stream-filter.js` and `evm/compare-evm.py`, with the call checks of the Aptos stream.
+The folder is self-contained. `bnb-report.py` uses the same method, row format, and reconciliations as `evm/evm-report.py`, without the parts that only apply to Ethereum, and `bnb-admin-state.py` matches `evm/evm-admin-state.py`. `bnb-stream-filter.js` and `compare-bnb.py` follow `evm/evm-stream-filter.js` and `evm/compare-evm.py`, with the call checks of the Aptos stream. `bnb-sql-explorer.sql` follows `evm/evm-sql-explorer.sql`.
+
+The first block of 2026 is **73631159**, at 2026-01-01 00:00:00 UTC; block 73631158 is at 2025-12-31 23:59:59 UTC. Start a 2026 stream or SQL query there.
 
 ## Requirements
 
@@ -32,7 +35,7 @@ python bnb/bnb-report.py --supply-tokens 0x...,0x... [--start ISO] [--end ISO] >
 python bnb/bnb-admin-state.py --tokens 0x...,0x... [--holders 0x...,0x...] [--start ISO] [--end ISO] > bnb_admin_state.jsonl
 ```
 
-- `--start` defaults to `2026-01-01T00:00:00Z`.
+- `--start` defaults to `2026-01-01T00:00:00Z`, which starts the window at block 73631159.
 - Without `--end`, the window runs to the latest finalized block. Set `--end` to rerun exactly the same blocks.
 - With `--end`, the window stops at the last block before the first block at or after that time.
 - `--start-block` and `--end-block` set the window by block number instead, in all three commands. Use them to cover exactly the blocks a stream delivers.
@@ -235,8 +238,8 @@ The `blocks` list makes completeness checkable: `compare-bnb.py` confirms that e
 ### Configuring the filter
 
 At the top of `bnb-stream-filter.js`:
-- **`WALLETS`**: the wallets to report on, lowercase. It ships with the two public test wallets used below (public wallets only). Replace them with the wallets to report on.
-- **`TOKENS`**: the tokens whose mints, burns, admin events, and calls to report, each with its `symbol` (as the contract's `symbol()` returns it), `decimals`, and the `zeroIsHolder` and `wrapped` flags. It ships with BSC-USD (whose `symbol()` is `USDT`), USDC, WBNB, USD1, and FDUSD, all with 18 decimals. The symbols and decimals are checked against `bnb-report.py`'s on-chain reads by the compare: a wrong one shows as a field difference.
+- **`WALLETS`**: the wallets to report on, lowercase. It ships empty, as the Ethereum filter does. Add the wallets to report on, or for a stream test, the test's wallets (step 3 of the tests below).
+- **`TOKENS`**: the tokens whose mints, burns, admin events, and calls to report, each with its `symbol` (as the contract's `symbol()` returns it), `decimals`, and the `zeroIsHolder` and `wrapped` flags. It ships with BSC-USD (whose `symbol()` is `USDT`), USDC, WBNB, USD1, and FDUSD, all with 18 decimals: the main stablecoins and the wrapped native token, as the Ethereum filter ships with USDC, USDT, WETH, and PYUSD. Replace or extend them with the tokens to report on. The symbols and decimals are checked against `bnb-report.py`'s on-chain reads by the compare: a wrong one shows as a field difference.
 
 ### Why Streams for this
 
@@ -264,11 +267,11 @@ At the top of `bnb-stream-filter.js`:
 1. Open **Streams** in the Quicknode dashboard and click **+ New Stream**.
 2. Name the stream and select **BNB Smart Chain Mainnet**.
 3. On the same step, set the range:
-   - **Start** and **End**: a test range from the next section, or for the full report, the first block of 2026 and an open end. `bnb-report.py --start 2026-01-01T00:00:00Z` prints that block number as the first block of its run.
+   - **Start** and **End**: a test range from the next section, or for the full report, block **73631159**, the first block of 2026, and an open end. `bnb-report.py --start 2026-01-01T00:00:00Z` prints the same block as the first block of its run.
 
    Set the batch size (blocks per delivery) here too. Click **Next**.
 4. Select the **Block with Receipts + debug_trace** dataset. Click **Fetch payload** to preview a block.
-5. Click **Customize your payload** to open the filter editor. Choose JavaScript, replace the code with the contents of `bnb-stream-filter.js`, and click **Run test**.
+5. Click **Customize your payload** to open the filter editor. Choose JavaScript, replace the code with the contents of `bnb-stream-filter.js` with your `WALLETS` filled in, and click **Run test**.
    - Every block returns a `blocks` entry, with rows only where a listed wallet or token appears.
    - If `untraced` is above 0 in the test output, traces did not arrive in the payload. `payload_keys` then shows what the payload held instead.
 
@@ -291,21 +294,21 @@ CREATE TABLE public.bnb_streams (
 
 Each delivery lands as one row, with the filter's output in `data`. Check the [PostgreSQL destination page](https://www.quicknode.com/docs/streams/destinations/postgresql) for the current layout before creating a table for a new stream.
 
-Streams bills API credits per block processed, whatever the filter returns. At about 192,000 blocks a day, a full 2026 backfill is about 63 million blocks; the [API Credits Calculator](https://www.quicknode.com/docs/streams/billing) estimates the cost of a range.
+Streams bills API credits per block processed, whatever the filter returns. At about 192,000 blocks a day, a full 2026 backfill from block 73631159 is about 63 million blocks; the [API Credits Calculator](https://www.quicknode.com/docs/streams/billing) estimates the cost of a range.
 
 ### Testing the stream against bnb-report.py
 
-Three short tests, each around an event found in the RPC tests, so that the stream is checked on staking, internal BNB, an EIP-7702 wallet, an issuer freeze, and a logged admin event. Each covers 250 blocks either side of the event's block, about four minutes of chain:
+Three tests, each around an event found in the RPC tests, so that the stream is checked on staking, internal BNB, an EIP-7702 wallet, an issuer freeze, and a logged admin event. Each covers 250 blocks either side of the event's block, about four minutes of chain:
 
-| Test | Around | Blocks | What it exercises |
-|---|---|---|---|
-| S1 | Block 137203698: `0x41831c…c9ba` (an EIP-7702 wallet) claims 1.009497720283155699 BNB from stBscScan (T3 claim 2) | 137203448 to 137203948 | A `staking` row, the claim as an `internal_call` transfer, an EIP-7702 wallet's fees, and the mints and burns of the `TOKENS` tokens in the range |
-| S2 | Block 130552374: USD1 freezes `0x5227f6…2f8c` (T8) | 130552124 to 130552624 | An issuer freeze through `freeze(address)` that logs no event the scripts know: an `admin` row found from state, the stream's `call` rows naming the wallet, and `bnb-admin-state.py`'s change in the same block |
-| S3 | Block 90773092: USD1 upgrades its implementation to `0x694a…1f08` through `upgradeToAndCall` (T8) | 90772842 to 90773342 | A logged admin event: USD1's `Upgraded` as an `admin` row on both sides, the upgrade as a stream `call` row made through an intermediate contract, and `bnb-admin-state.py`'s implementation change in the same block |
+| Test | Around | Blocks | Wallets | What it exercises |
+|---|---|---|---|---|
+| S1 | Block 137203698: `0x41831c…c9ba` (an EIP-7702 wallet) claims 1.009497720283155699 BNB from stBscScan (T3 claim 2) | 137203448 to 137203948 | W1, W2 | A `staking` row, the claim as an `internal_call` transfer, an EIP-7702 wallet's fees, and the mints and burns of the `TOKENS` tokens in the range |
+| S2 | Block 130552374: USD1 freezes `0x5227f6…2f8c` (T8) | 130552124 to 130552624 | W1, W2 | An issuer freeze through `freeze(address)` that logs no event the scripts know: an `admin` row found from state, the stream's `call` rows naming the wallet, and `bnb-admin-state.py`'s change in the same block |
+| S3 | Block 90773092: USD1 upgrades its implementation to `0x694a…1f08` through `upgradeToAndCall` (T8) | 90772842 to 90773342 | W1, W2 | A logged admin event: USD1's `Upgraded` as an `admin` row on both sides, the upgrade as a stream `call` row made through an intermediate contract, and `bnb-admin-state.py`'s implementation change in the same block |
 
 Run them one at a time into an empty table: `compare-bnb.py` checks that the stream's blocks are contiguous, so two separate ranges in one table read as missing blocks.
 
-**1. Set up the shell.** From the `share` folder. These are shell variables, so set them again in each new terminal; a variable left over from another session, such as an Aptos wallet in `W1`, stops `bnb-report.py` with an address error.
+**1. Set up the shell.** From the repository root. These are shell variables, so set them again in each new terminal; a variable left over from another session, such as an Aptos wallet in `W1`, stops `bnb-report.py` with an address error.
 
 ```
 export QN_BSC_URL=https://<name>.bsc.quiknode.pro/<token>/
@@ -317,6 +320,13 @@ mkdir -p out
 ```
 
 In zsh, pasted lines that start with `#` run as commands unless comments are on. Run `setopt interactivecomments` once, or add it to `~/.zshrc`.
+
+To check the first block of 2026 over RPC, run a one-second supply window; its first line should read `blocks 73631159..73631160, first block hash 0xc2d85b3806365a283ebf82dc367177a81e8af5e8fb41072d49c772e952d05575`:
+
+```
+python bnb/bnb-report.py --supply-tokens 0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c \
+  --start 2026-01-01T00:00:00Z --end 2026-01-01T00:00:01Z 2>&1 >/dev/null | head -1
+```
 
 **2. Clear the table.** Pause or delete any earlier BNB stream that writes to it first, then:
 
@@ -330,23 +340,44 @@ If other streams share the table, delete only this stream's rows instead, with t
 psql "$PG" -c "DELETE FROM public.bnb_streams WHERE stream_id = 'STREAM_ID'"
 ```
 
-**3. Run the stream** over S1's blocks (Start and End in step 3 of the dashboard setup). Wait until the dashboard shows the stream finished at the last block before exporting in step 5: an export taken before the stream delivers is empty, and `compare-bnb.py` stops with `No blocks in the stream file`.
+**3. Set the filter's wallets and run the stream.** In the filter's `WALLETS`, list the test's wallets from the table above, W1 and W2, lowercase. Then run the stream over the test's blocks (Start and End in step 3 of the dashboard setup). Wait until the dashboard shows the stream finished at the last block before exporting in step 5: an export taken before the stream delivers is empty, and `compare-bnb.py` stops with `No blocks in the stream file`.
 
 **4. Run the RPC scripts over the same blocks.** `--watch-tokens $TOKENS` makes each wallet run check every `TOKENS` token's flags, as the stream watches calls into all of them:
 
 ```
-T=s1; FROM=137203448; TO=137203948
-for W in $W1 $W2; do
+T=s1; FROM=137203448; TO=137203948; WS="$W1 $W2"
+for W in ${=WS}; do
   python bnb/bnb-report.py --address $W --watch-tokens $TOKENS --start-block $FROM --end-block $TO \
     > out/cmp_${T}_$W.jsonl 2> out/cmp_${T}_$W.log
 done
 python bnb/bnb-report.py --supply-tokens $TOKENS --start-block $FROM --end-block $TO \
   > out/cmp_${T}_supply.jsonl 2> out/cmp_${T}_supply.log
-python bnb/bnb-admin-state.py --tokens $TOKENS --holders $W1,$W2 --start-block $FROM --end-block $TO \
+python bnb/bnb-admin-state.py --tokens $TOKENS --holders ${WS// /,} --start-block $FROM --end-block $TO \
   > out/cmp_${T}_admin_state.jsonl 2> out/cmp_${T}_admin_state.log
 ```
 
-**5. Export the stream and compare.** Give each `--wallet` its own address and its own file:
+`${=WS}` splits the list in zsh; in bash, write `$WS`.
+
+**5. Check the table, export the stream, and compare.** First check that the table holds exactly the test's blocks, with `FROM` and `TO` still set from step 4. This catches a table that still holds an earlier test's rows, or a stream that has not finished delivering:
+
+```
+read MIN MAX N COVERED <<< "$(psql "$PG" -At -F' ' -c "SELECT min(from_block_number), max(to_block_number), count(*), sum(to_block_number - from_block_number + 1) FROM public.bnb_streams")"
+if [ "$MIN" = "$FROM" ] && [ "$MAX" = "$TO" ] && [ "$COVERED" = "$((TO - FROM + 1))" ]; then
+  echo "# table: blocks $MIN..$MAX, $COVERED blocks in $N deliveries -> READY"
+else
+  echo "# table: blocks ${MIN:-none}..${MAX:-none}, ${COVERED:-0} of $((TO - FROM + 1)) blocks in $N deliveries -> NOT READY"
+fi
+```
+
+| Result | Meaning |
+|---|---|
+| `READY` | The table starts at `FROM`, ends at `TO`, and its deliveries cover each block once |
+| `NOT READY`, first or last block outside `FROM` to `TO` | The table still holds another test's rows: clear it (step 2) and run the stream again |
+| `NOT READY`, ends before `TO` or covers fewer blocks | The stream has not finished: wait for the dashboard to show the last block, then check again |
+| `NOT READY`, covers more blocks than the range | Deliveries overlap, for example after a restart or a restream on reorg: clear the table and run the stream again |
+| `NOT READY`, `none..none` | The table is empty: the stream has not delivered yet, or writes to another table |
+
+Only compare once the check says `READY`. Then give each `--wallet` its own address and its own file:
 
 ```
 psql "$PG" -At -c "SELECT data FROM public.bnb_streams ORDER BY from_block_number" > out/cmp_${T}_stream.jsonl
@@ -370,9 +401,12 @@ To list the stream's `call` rows, or its rows of one type:
 jq -c '.rows[] | select(.record == "call")' out/cmp_${T}_stream.jsonl
 ```
 
-**6. Repeat for S2 and S3:** clear the table each time, run the stream over the test's blocks, and run steps 4 and 5 with `T=s2; FROM=130552124; TO=130552624` for S2, or `T=s3; FROM=90772842; TO=90773342` for S3.
+**6. Repeat for the other tests:** clear the table each time, set the test's wallets in the filter, run the stream over the test's blocks, and run steps 4 and 5 with:
+- S2: `T=s2; FROM=130552124; TO=130552624; WS="$W1 $W2"`
+- S3: `T=s3; FROM=90772842; TO=90773342; WS="$W1 $W2"`
 
 What a passing run shows:
+- the table check in step 5 says `READY`
 - no `# error:` lines: every RPC file is a complete run for the wallet it is paired with
 - `# stream:` every block in the range, no parent-hash breaks, and no incomplete payloads
 - `# transfer`, `# fee`, `# supply`, `# admin`, and `# staking`: all rows matched, with none stream only or RPC only. S1 has one `staking` row (the claim) and the claim's `internal_call` transfer. S3 has one `admin` row, USD1's `Upgraded`, which on the RPC side comes from the supply run
@@ -384,9 +418,9 @@ What a passing run shows:
   In S3, `bnb-admin-state.py` finds USD1's `eip1967_implementation` changing at block 90773092, and the stream's `upgradeToAndCall(address,bytes)` (`0x4f1ef286`) call into USD1 in that block names the new implementation.
 - `# result: MATCH`
 
-### Stream test results (December 4, 2026)
+### Stream test results
 
-All three tests match. Each compared the stream with `bnb-report.py` wallet runs for W1 and W2 with `--watch-tokens $TOKENS`, a supply run on `TOKENS`, and `bnb-admin-state.py` on `TOKENS` with both wallets as holders.
+S1 to S3 ran on December 4, 2026, and all three match. Each compared the stream with `bnb-report.py` wallet runs with `--watch-tokens $TOKENS`, a supply run on `TOKENS`, and `bnb-admin-state.py` on `TOKENS` with the test's wallets as holders.
 
 **S1: MATCH.** Stream over blocks 137203448 to 137203948:
 
@@ -440,6 +474,70 @@ S3 is the first stream test with a logged admin event; S1 and S2 had none. The u
 **Run test outputs.** The two `BNBCHAIN_MAINNET-BLOCK_WITH_RECEIPTS_DEBUG_TRACE-<block>.json` files in this folder are the filter's output for one block each, from the dashboard's Run test:
 - **Block 130552374 (S2):** `untraced` 0, with a receipt and a trace for each of the block's 60 transactions. It also showed `balanceOf` calls into USDC, USDT, and WBNB as `call` rows; the filter now counts reads made with `CALL` as routine, and the S2 stream had none.
 - **Block 90773092 (S3):** `untraced` 0, with a receipt and a trace for each of the block's 104 transactions, at 2026-04-05 13:59:51 UTC. It holds USD1's `Upgraded` `admin` row and the `upgradeToAndCall` `call` row above, and the block's WBNB mint and burn `supply` rows.
+
+These outputs were taken while the filter shipped with W1 and W2 in `WALLETS`; it now ships empty.
+
+## SQL Explorer: bnb-sql-explorer.sql
+
+Quicknode SQL Explorer's `evm-mainnet` cluster holds indexed BNB Smart Chain data under the network name `bsc`, from block 0, so the transfer, fee, supply, admin, and staking rows come from SQL with no stream or destination to run. Use it for history, ad hoc ranges, and backfills; use Streams for continuous delivery.
+
+| Table | Used for |
+|---|---|
+| `evm_blocks` | Block coverage, base fee, block and parent hashes |
+| `evm_native_transfers` | BNB moved in top-level and internal calls, with `trace_address`, including staking claims |
+| `evm_transfer_candidates` | Token transfer logs and WBNB `Deposit`/`Withdrawal` |
+| `evm_logs` | Admin events, StakeHub staking events, and events a contract or EIP-7702 wallet's own code emitted |
+| `evm_transactions` | Gas used, effective gas price, blob gas |
+
+The file has six queries:
+- block coverage
+- transfers
+- fees
+- supply
+- admin
+- staking
+
+Each starts with its own parameters: `wallets` (lowercase hex without `0x`; replace the placeholder), `tokens` (BSC-USD, USDC, WBNB, USD1, and FDUSD, as in the filter's `TOKENS`), and `first_block` and `last_block`, both inclusive. They ship set to the S1 and S3 ranges. For the 2026 window, `first_block` is 73631159. Run each query in the SQL Explorer dashboard on the `evm-mainnet` cluster, or through the SQL Explorer REST API with `clusterId` `evm-mainnet`.
+
+### How the queries differ from the Ethereum ones
+
+`bnb-sql-explorer.sql` is `evm/evm-sql-explorer.sql` with these changes:
+- **Network and wrapped token.** `network` is `bsc`, and WBNB takes WETH's place. Only WBNB gets `sent_to_zero` rows.
+- **No USDT `Issue`, `Redeem`, or `DestroyedBlackFunds`.** BSC-USD is a Binance-Peg token and changes supply through `Transfer` events.
+- **Fees.** `burnt_wei` is null and the whole fee is `priority_wei`, as in `bnb-report.py` (see Fees). Fee rows also cover transactions in which a wallet's own code emitted an event, as the stream's do.
+- **Admin.** Adds the StakeHub's `BlackListed` and `UnBlackListed`: 18 events in all, the same as `bnb-report.py`.
+- **Staking.** A sixth query writes `staking` rows like the stream's, with `credit_contract` and `credit_contract_to` null.
+
+### Test results (December 10, 2026)
+
+Run on the ranges of stream tests S1 and S3, with W1 and W2 as wallets, and compared with the stream and RPC results above:
+
+| Query | Range | Result |
+|---|---|---|
+| Block coverage | S1, blocks 137203448 to 137203948 | 501 of 501 blocks, no parent-hash breaks, 99,093 transactions |
+| Transfers | S1 | 3 rows, as in the stream and RPC: the claim's `in` 1.009497720283155699 BNB, `via` `internal_call`, `trace_address` `[0,0,1]`, counterparty `0xf378f76a…f0e1`; and W1's two sends |
+| Fees | S1 | 5 rows, as in the stream and RPC, all paid by W1; the claim's is 3,578,850,000,000 wei (71,577 gas at 0.05 gwei), and two sends carry a zero gas price |
+| Supply | S1 | 7,134 rows, the count the stream and RPC matched: 2,679 WBNB mints and 4,455 WBNB burns. No mint or burn of the other four tokens in the range |
+| Admin | S3, blocks 90772842 to 90773342 | 1 row, as in the stream and RPC: USD1's `Upgraded` at `log_index` 243 of transaction `0x275bea6d…afd8`, `subject` `0x694aa534…1f08`, `previous` null |
+| Staking | S1 | 1 row, as in the stream and RPC: `claim` at `log_index` 405, validator `0x0c5c5472…3a54`, 1.009497720283155699 BNB |
+
+These compare row counts and the values given above, not every field with `compare-bnb.py`. The staking query first returned no rows: its outer `concat('0x', delegator) AS delegator` shadowed the inner column the filter read. It now uses separate inner names, and the file's header describes the trap.
+
+The first block of 2026 was found with SQL Explorer as well: block 73631159 has timestamp 1767225600 (2026-01-01 00:00:00 UTC) and hash `0xc2d85b3806365a283ebf82dc367177a81e8af5e8fb41072d49c772e952d05575`, and block 73631158 is at 2025-12-31 23:59:59 UTC.
+
+### Limits
+
+- **Row cap.** SQL Explorer returns at most 10,000 rows per query. Page with `LIMIT 10000 OFFSET n`, or split the block range. WBNB alone gave 7,134 supply rows in S1's 501 blocks.
+- **Admin query cost.** It reads every log with an admin topic across the range: 10.5 seconds for S3's 501 blocks. Split long ranges.
+- **No state.** `status` and `stake_status` rows, `balance_verified`, `symbol_flags`, `unexplained` rows, and staking rewards need state and come from `bnb-report.py`.
+- **Admin changes with no known event.** USD1's freeze logs no event the queries know, so they miss it. `bnb-report.py` and `bnb-admin-state.py` find it from state, and the stream from its `call` rows.
+- **Not exercised yet,** because nothing of the kind happened in the test ranges:
+  - token transfer rows for a wallet
+  - `sent_to_zero`
+  - mints and burns of BSC-USD, USDC, USD1, and FDUSD
+  - admin events whose subject or previous is a wallet, including StakeHub `BlackListed`
+  - `Delegated`, `Undelegated`, and `Redelegated`
+- **Fields not carried,** as in the Ethereum queries: `timestamp_utc`, `success`, `sender`, `to`, `method_id`, transfer `symbol`, scaled amounts, and admin `tx_from`. `spam_suspect` is not computed. `trace_address` is `[]` on token rows, where the stream has null.
 
 ## Tests
 
