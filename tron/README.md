@@ -1,0 +1,148 @@
+# TRON wallet and token report
+
+The wallet and token report for TRON, in the same row format as the Aptos, Ethereum, and BNB Smart Chain reports:
+- **Wallet report:** for one wallet and a time window, every TRX and TRC-20 movement in or out of the wallet, the fee of each transaction it sent, and admin events about it: blacklisting, destroyed funds, ownership changes, pauses, and account permission updates.
+- **Token supply report:** for each TRC-20 token, every mint and burn, including USDT `Issue`, `Redeem`, and `DestroyedBlackFunds`, and every admin event of the contract.
+
+| File | Approach |
+|---|---|
+| `tron-report.py` | Quicknode RPC: the TRON HTTP API and the endpoint's Ethereum-style JSON-RPC. Finds one wallet's or token's activity without scanning blocks. |
+
+Status: all three tests passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows.
+
+## Requirements
+
+- Python 3 with `requests` (`pip install requests`)
+- A Quicknode TRON mainnet endpoint. The script uses:
+  - `/wallet/getaccountbalance` for the TRX balance at a past block
+  - `/wallet/getblockbalance` for every TRX balance operation in a block
+  - `/wallet/gettransactionbyid` and `/wallet/gettransactioninfobyid` for each transaction's contract and fee
+  - `eth_getLogs` and `eth_call` on `/jsonrpc` for TRC-20 logs and reads
+
+## Run
+
+```
+export QN_TRON_URL=https://<name>.tron-mainnet.quiknode.pro/<token>/
+python tron/tron-report.py --address T... [--start ISO] [--end ISO] [--watch-tokens T...,T...] [--samples N] > tron_wallet.jsonl 2> tron_wallet.log
+python tron/tron-report.py --supply-tokens T...,T... [--start ISO] [--end ISO] > tron_supply.jsonl 2> tron_supply.log
+```
+
+- `--start` defaults to `2026-01-01T00:00:00Z`. Without `--end`, the window runs to the latest solidified block.
+- `--start-block` and `--end-block` set the window by block number instead. Use them to cover exactly the blocks a stream delivers.
+- `--watch-tokens` lists TRC-20 tokens whose blacklist and pause flags to check for the wallet, as well as USDT (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`) and the tokens it moved.
+- `--samples` adds evenly spaced TRX balance reads to the search (default 0). See Limits.
+- `--log-chunk` sets the blocks per `eth_getLogs` request (default 5,000). The script halves a range the endpoint refuses.
+- Every address must be a base58check TRON address starting with `T`. Anything else stops the run before any request.
+
+## How the wallet report finds activity
+
+TRON nodes keep no per-account transaction list, and TRON accounts have no nonce. So the report combines three sources:
+
+1. **TRC-20 transfers:** `eth_getLogs` topic filters on `Transfer` with the wallet as sender or recipient.
+2. **Blocks where the TRX balance changed:** a binary search on `/wallet/getaccountbalance`, the balance at a past block. Every block with one of the wallet's TRC-20 transfers is added, since the wallet may have paid a fee there.
+3. **What changed in each of those blocks:** `/wallet/getblockbalance` lists every TRX balance operation in a block, by transaction. Fees are included, and so are internal TRX transfers from contracts.
+
+Admin events about the wallet come from logs:
+- USDT-style `AddedBlackList`, `RemovedBlackList`, and `DestroyedBlackFunds`
+- USDC-style `Blacklisted` and `UnBlacklisted`
+- `OwnershipTransferred` to or from the wallet
+- pauses of the tokens checked
+
+The USDT-style events name the wallet in the log data on Ethereum, but TRON's USDT indexes it as a topic. The script reads it from either place. A `DestroyedBlackFunds` event is also a burn: a `transfer` row with `kind` `burn` in the wallet report and a `supply` row in the supply report.
+
+Account permission updates the wallet sent are `admin` rows too, since they change who controls the account.
+
+Where the endpoint serves `eth_call` at past blocks, the report also searches the wallet's `isBlackListed` flag and each token's `paused()` flag over the window. A change with no known event in its block becomes an `admin` row with `discovered_by` `state_change`.
+
+## Rows
+
+| `record` | One row per |
+|---|---|
+| `transfer` | TRX movement, net of the fee, one per transaction: `kind` is `transfer`, `contract_call`, `stake`, `unstake`, `unstake_withdraw`, `reward_withdraw`, or the contract type. Or a TRC-20 transfer: `kind` is `transfer`, `mint`, or `burn` |
+| `fee` | Transaction the wallet sent: `fee_sun`, the energy and bandwidth fees and usage from its receipt, and `burnt_sun`. TRON burns the TRX paid for energy and bandwidth. A transaction covered by staked energy and free bandwidth has a fee of 0 |
+| `admin` | Admin event, permission update (`permissions_updated`, with the new owner and active permissions), or flag change found from state |
+| `status` | At the window's last block, or now where past reads are not served (`status_block`): the wallet's TRX balance, with its stake, votes, unclaimed rewards, permissions, and TRC-10 balances now; and per token checked, the wallet's balance, `holder_blacklisted`, `paused`, and `owner()` |
+| `supply` | Supply report: mint or burn, with the account |
+
+## Reconciliation
+
+Stderr prints:
+- **TRX:** the balance change over the window (from `/wallet/getaccountbalance` at both ends) against the rows found.
+- **Each token:** the same check with `balanceOf` at both ends, where the endpoint serves `eth_call` at past blocks. Otherwise it says `not reconciled`.
+- **Supply report:** mints and burns counted by event, admin events counted by event, and the `totalSupply()` change against minted minus burnt, under the same condition.
+
+## What this covers
+
+| Requirement | On TRON |
+|---|---|
+| R1, from 2026-01-01 | `--start` default |
+| R2, all in and out transactions, no block scan | TRC-20 from logs; TRX from the balance search and `getblockbalance`. See Limits for TRC-10 |
+| R3, fee per transaction | `fee` rows from `gettransactioninfobyid` |
+| R6 mint, R8 burn | `transfer` and `supply` rows, including USDT `Issue`, `Redeem`, and `DestroyedBlackFunds` |
+| R7 owner change | `OwnershipTransferred` admin rows, and `permissions_updated` for the account's own keys |
+| R9 freeze, R10 blacklist | USDT `AddedBlackList` and `RemovedBlackList`, USDC-style `Blacklisted`, `isBlackListed` searched from state, and `DestroyedBlackFunds` |
+
+## Limits
+
+- **TRX movements that cancel out:** the balance search finds a block only where the balance at the two ends of a searched range differs. Two TRX movements that cancel out exactly inside one range are not seen. `--samples` narrows the ranges, and the TRX reconciliation shows whether anything is missing.
+- **TRC-10 tokens:** TRC-10 transfers emit no logs and often cost no TRX, so they are not listed. The `status` row shows the wallet's TRC-10 balances now.
+- **Past reads:** some endpoints serve `eth_call` only at `latest`; the endpoint used for the tests did. Then:
+  - token balances and `totalSupply()` are not reconciled over the window;
+  - blacklist and pause flags are not searched from state, so a change made without an event is not found;
+  - token `status` rows are as of now.
+
+  Stderr says so. USDT logs an event for every blacklisting and destruction, so its rows are complete either way.
+- **USDT issuance:** `Issue` and `Redeem` move the token owner's balance without naming it. They show in the supply report, not in the owner's wallet report.
+
+## Tests
+
+Every test runs on public addresses. Run from the repository root.
+
+```
+export QN_TRON_URL=https://<name>.tron-mainnet.quiknode.pro/<token>/
+mkdir -p out
+```
+
+**T1: USDT supply and blacklist events** over 7 days:
+
+```
+python tron/tron-report.py --supply-tokens TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t --start 2026-11-30T00:00:00Z --end 2026-12-07T00:00:00Z > out/tron_t1_usdt.jsonl 2> out/tron_t1_usdt.log
+```
+
+**T2: a blacklisted wallet whose funds were destroyed.** Take the `subject` of a `DestroyedBlackFunds` `admin` row from T1 and run it over the same 7 days. The run below used `TG4ME2SkmQBSSow997NhdSj5u3cg631Nfs`:
+
+```
+python tron/tron-report.py --address TG4ME2SkmQBSSow997NhdSj5u3cg631Nfs --start 2026-11-30T00:00:00Z --end 2026-12-07T00:00:00Z > out/tron_t2_blacklisted.jsonl 2> out/tron_t2_blacklisted.log
+```
+
+**T3: an active wallet.** Take the `subject` of a `RemovedBlackList` `admin` row from T1, which usually moves funds once freed, and run it from the day of its removal, then again with `--samples 24`. The run below used `TE7Fecv2PmrHiYAtisis2F29cSEPvJCeBF`, removed on Dec 1:
+
+```
+python tron/tron-report.py --address TE7Fecv2PmrHiYAtisis2F29cSEPvJCeBF --start 2026-12-01T00:00:00Z --end 2026-12-07T00:00:00Z > out/tron_t3_active.jsonl 2> out/tron_t3_active.log
+python tron/tron-report.py --address TE7Fecv2PmrHiYAtisis2F29cSEPvJCeBF --start 2026-12-01T00:00:00Z --end 2026-12-07T00:00:00Z --samples 24 > out/tron_t3_samples.jsonl 2> out/tron_t3_samples.log
+```
+
+Checks:
+
+```
+grep -H -E "MISMATCH|warning|not reconciled|Traceback|error" out/tron_*.log
+grep -H -E "\-> (OK|MISMATCH)|state |admin:|supply " out/tron_*.log
+for f in out/tron_*.jsonl; do echo "== $f"; grep -o '"record": "[a-z_]*"' "$f" | sort | uniq -c; done
+diff <(grep -v '"record": "status"' out/tron_t3_active.jsonl) <(grep -v '"record": "status"' out/tron_t3_samples.jsonl) && echo SAME
+```
+
+| Test | Passes when |
+|---|---|
+| T1 | `supply` rows for `Issue`, `Redeem`, or `DestroyedBlackFunds`; `admin` rows for `AddedBlackList`; and USDT `OK` against `totalSupply()`, or `not reconciled` with the past-read warning |
+| T2 | A `blacklisted_funds_destroyed` `admin` row and a USDT `transfer` row with `kind` `burn` for the wallet, `holder_blacklisted` true in the USDT `status` row, and TRX `OK`. A `blacklisted` row appears too where the wallet was blacklisted inside the window |
+| T3 | TRX `OK`; a `fee` row for every transaction the wallet sent; the `unblacklisted` row; and `SAME` from the `diff`, so the `--samples 24` run found the same rows |
+
+### Results
+
+All runs on 2026-12-08, on an endpoint that served `eth_call` only at the latest block.
+
+| Test | Input | Result |
+|---|---|---|
+| T1 | USDT, 2026-11-30 to 2026-12-07 (blocks 88440820 to 88642362) | Passed. 9 `DestroyedBlackFunds` burns totalling 1,475,268.997140 USDT. Admin events: 101 `AddedBlackList`, 9 `DestroyedBlackFunds`, and 7 `RemovedBlackList`, all sent by `TRLi4KskHxfACnxKzLrf2wNHauWUQpwziN`. No `Issue` or `Redeem` in the window. `totalSupply` not reconciled. The first run found no burns, because TRON's USDT indexes the holder in `DestroyedBlackFunds`; the script now reads either layout |
+| T2 | `TG4ME2SkmQBSSow997NhdSj5u3cg631Nfs`, same window | Passed. A burn row for 160,862.051500 USDT and a `blacklisted_funds_destroyed` row, both in tx `55225d56451467414195cdb437b6b51506be8afec57db3ca47bb2e7954942cb6` on Nov 30 at 16:37 UTC. `holder_blacklisted` true and a USDT balance of 0, as of now. No `blacklisted` row: the wallet was blacklisted before the window. TRX `OK` with no change |
+| T3 | `TE7Fecv2PmrHiYAtisis2F29cSEPvJCeBF`, 2026-12-01 to 2026-12-07 | Passed. 15 blocks with a TRX balance change and 4 USDT transfer logs, giving 15 `transfer` rows. 5 `fee` rows for the 5 transactions it sent. The `unblacklisted` row. TRX `OK` (a change of -89.239972 TRX, all explained). The `--samples 24` run found the same rows |
