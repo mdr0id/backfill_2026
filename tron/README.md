@@ -10,7 +10,7 @@ The wallet and token report for TRON, in the same row format as the Aptos, Ether
 | `tron-stream-filter.js` | Quicknode Streams filter for the Block with Receipts + Native Block dataset. Emits the rows the payload supports in `tron-report.py`'s format, and an `rpc_needed` row for each transaction whose fee or TRX amount must come from RPC. See Streams filter below. |
 | `compare-tron.py` | Compares the stream's rows with `tron-report.py`'s over the same blocks, counting the gaps the stream has by design apart from real differences. See Compare below. |
 
-Status: all three tests of `tron-report.py` passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows. `tron-stream-filter.js` is a draft and has not been run in Streams yet, so `compare-tron.py` has not been run either.
+Status: all three tests of `tron-report.py` passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows. `tron-stream-filter.js` passed its Run test on block 86880010 on 2026-12-11, with and without the native block (see Run test below). `compare-tron.py` has not been run yet: it needs a short stream into Postgres and `tron-report.py` runs over the same blocks.
 
 ## Requirements
 
@@ -134,6 +134,17 @@ Where the filter's rows and `tron-report.py`'s differ by design:
 - `tron-report.py` takes TRX counterparties from `getblockbalance` operations, so they can differ from the filter's.
 - The filter writes a `fee` row for every transaction a wallet sent. `tron-report.py` finds only those that changed the TRX balance or moved a token, so a transaction paid for entirely with free bandwidth and staked energy shows only in the stream.
 - The filter reports blacklist events naming a wallet from any contract. `tron-report.py` checks USDT, the tokens the wallet moved, and `--watch-tokens`.
+
+### Run test
+
+On 2026-12-11 the filter was run with the Run test in the Quicknode Streams dashboard, on block 86880010, with `WALLETS` set to `TUTcqhDBRgZtvThaA68URxg5qRTRPdSBcZ` and `THbMEHq7xC8kCUNcG75PCSZhVLFNHBYxvm`. In that block the first sent the second 20 USDT, in tx `e92b8708230e3c730f9a7d14a924ab1b42ed0a148ba5ac8c589deeab063ec1fd`; neither wallet is in any other transaction of the block. Every value below was checked against TronScan.
+
+| Dataset | Result |
+|---|---|
+| Block with Receipts + Native Block | Passed. The `blocks` entry has TronScan's hash and parent hash, `timestamp_utc` `2026-10-06T18:52:36+00:00`, 365 transactions, receipts, and native transactions, and nothing missing. The two USDT `transfer` rows carry TronScan's addresses, `amount` `20.000000`, and each other as counterparty. The `fee` row has `contract_type` `TriggerSmartContract`, `fee_limit` 100000000, and `receipt_gas_used` 64285, which is TronScan's `energy_usage_total` for the transaction. The `rpc_needed` row asks only for `fee`; TronScan shows the fee was 0. There is no TRX row, since the call moved no TRX |
+| Block with Receipts, no native block | Passed as the fallback: the same two USDT rows; `missing_native` 365 with `payload_keys` `block` and `receipts`; `contract_type` and `fee_limit` null; and `rpc_needed` asking for `fee` and `native_block` |
+
+The payload carries addresses as hex. The filter's base58 addresses match TronScan's, so its SHA-256 and base58 encoding work in the Streams runtime. Not yet seen in a Run test: TRX transfers, stakes, permission updates, TRC-10 transfers, mints, burns, and admin events.
 
 ### Compare
 
