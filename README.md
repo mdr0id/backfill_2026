@@ -5,7 +5,7 @@ Wallet and token reports for Aptos, Ethereum, Avalanche C-Chain, Celo, Kaia, BNB
 | Approach | How it works | Chains |
 |---|---|---|
 | Quicknode RPC | Python scripts that find each wallet's or token's activity, and each token's admin state changes, without scanning every block | Aptos, Ethereum, Avalanche C-Chain, Celo, Kaia, BNB Smart Chain, Solana, TRON, TON, Cosmos Hub, NEAR, Polkadot Asset Hub |
-| Quicknode Streams | A filter that reads every block once and keeps only rows for your wallets and tokens | Aptos, Ethereum, Avalanche C-Chain, Celo, Kaia, BNB Smart Chain, TRON (written, not yet run) |
+| Quicknode Streams | A filter that reads every block once and keeps only rows for your wallets and tokens | Aptos, Ethereum, Avalanche C-Chain, Celo, Kaia, BNB Smart Chain, TRON (Run test passed; compare not yet run) |
 | Quicknode SQL Explorer | SQL over indexed chain data | Ethereum, BNB Smart Chain |
 
 ## Chain coverage
@@ -19,7 +19,7 @@ Wallet and token reports for Aptos, Ethereum, Avalanche C-Chain, Celo, Kaia, BNB
 | BNB Smart Chain | `bnb-report.py`, `bnb-admin-state.py`. Tested | `bnb-stream-filter.js` (Block with Receipts + debug_trace). Compared with `compare-bnb.py` in stream tests S1 to S3, all three matching; see the BNB README | `bnb-sql-explorer.sql` (`evm-mainnet` cluster, network `bsc`). Checked on the stream test ranges S1 and S3: the same row counts as the stream and RPC. Admin changes with no event, such as USD1's freeze, need RPC |
 | Aptos | `aptos-report.py`. Tested | `aptos-stream-filter.js` (Block with Transactions). Compared with `compare-aptos.py` | No |
 | Solana | `solana-report.py`. Tested: wallet report and PYUSD supply report, see the Solana README. Holder burns on busy mints are only covered back to the `--max-txs` cap | Not yet built (Quicknode has Solana Streams). Needed for holder burns on busy mints | No |
-| TRON | `tron-report.py`. Tested: USDT supply report and two wallets, see the TRON README. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window | `tron/tron-stream-filter.js` (Block with Receipts + Native Block), with `compare-tron.py` to compare it with `tron-report.py`. Both written December 11 and not yet run. The payload holds no fees, no TRX that contracts move, and no amounts released by unstaking, so those stay with `tron-report.py`; the filter marks each transaction that needs them with an `rpc_needed` row. See the TRON README | No |
+| TRON | `tron-report.py`. Tested: USDT supply report and two wallets, see the TRON README. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window | `tron/tron-stream-filter.js` (Block with Receipts + Native Block), with `compare-tron.py` to compare it with `tron-report.py`. Built December 11. The filter passed its Run test on block 86880010 with and without the native block, every value matching TronScan; `compare-tron.py` has not been run yet. The payload holds no fees, no TRX that contracts move, and no amounts released by unstaking, so those stay with `tron-report.py`; the filter marks each transaction that needs them with an `rpc_needed` row. See the TRON README | No |
 | TON | `ton-report.py`. Tested: USDT supply report and one wallet over a closed and an open window, see the TON README. Where a wallet has several transactions in one block, the indexer keeps no balance between them, so those fees come from the receipt (`fee_basis` `receipt`) | No: Quicknode has no TON Streams | No |
 | Cosmos Hub | `cosmos-report.py`. Tested: ATOM supply report, a 30-day staking wallet, and an unbonding completion, see the Cosmos README. The Hub's feemarket module names neither the fee nor its payer in the `tx` event, so the report reads them from the payer's spend outside any message. Rewards a wallet sends to a separate withdraw address are not rows in its report | No: Quicknode has no Cosmos Streams | No |
 | NEAR | `near-report.py`. Tested: NEAR and USDT supply, a wallet sending NEAR, an incoming USDT transfer, a full-access key added, and a function-call key in use, see the NEAR README. Only the tokens named with `--tokens` are followed, and a freeze or blacklist that moves no balance is not seen | No: Quicknode has no NEAR Streams, though R13 lists NEAR | No |
@@ -85,7 +85,7 @@ backfill_2026/
 │   └── ton-report.py             RPC report: wallets (--address) and jetton supply (--supply-jettons)
 └── tron/
     ├── README.md                 Rows, how activity is found, reconciliation, coverage, Streams filter and what
-    │                             it needs RPC for, compare, tests and results
+    │                             it needs RPC for, Run test, compare, tests and results
     ├── tron-report.py            RPC report: wallets (--address) and TRC-20 supply (--supply-tokens)
     ├── tron-stream-filter.js     Streams filter (Block with Receipts + Native Block)
     └── compare-tron.py           Compares stream rows with tron-report.py rows, counting the stream's by-design gaps apart
@@ -162,11 +162,11 @@ On BNB Smart Chain, the wallet report also checks the wallet's freeze flag on US
 | Kaia Mainnet | `kaia/kaia-stream-filter.js` | Block with Receipts + debug_trace | 205039476 |
 | BNB Smart Chain Mainnet | `bnb/bnb-stream-filter.js` | Block with Receipts + debug_trace | 73631159 |
 | Aptos Mainnet | `aptos/aptos-stream-filter.js` | Block with Transactions | 551962571 |
-| TRON Mainnet (not yet run) | `tron/tron-stream-filter.js` | Block with Receipts + Native Block | 78854231 |
+| TRON Mainnet | `tron/tron-stream-filter.js` | Block with Receipts + Native Block | 78854231 |
 
-The Avalanche, Celo, and Kaia start blocks are the first blocks of the 2026 RPC runs in section 7 of the EVM README. TRON's is block 78854231, timestamped exactly 2026-01-01 00:00:00 UTC on TronScan; block 78854230 is at 2025-12-31 23:59:57. The TRON filter has not been run in a stream yet.
+The Avalanche, Celo, and Kaia start blocks are the first blocks of the 2026 RPC runs in section 7 of the EVM README. TRON's is block 78854231, timestamped exactly 2026-01-01 00:00:00 UTC on TronScan; block 78854230 is at 2025-12-31 23:59:57. The TRON filter has passed a Run test on one block (86880010); it has not yet streamed a range.
 
-To check a stream against the RPC report, run the RPC report over the stream's blocks and compare the two with `compare-evm.py` (Ethereum, Avalanche C-Chain, Celo, Kaia), `compare-bnb.py`, `compare-aptos.py`, or `compare-tron.py` (TRON; not yet run). `compare-tron.py` counts the rows the TRON stream cannot fill by design, such as fees and TRX that contracts move, as expected gaps, not differences. The Aptos README has a two-test procedure and the BNB README a three-test one, each with block ranges and the commands to clear the table between tests. The Avalanche and Celo READMEs each have three checks: the payload, a Run test on a known transaction with its expected rows, and a short-range compare; the Kaia README has the payload check and the short-range compare.
+To check a stream against the RPC report, run the RPC report over the stream's blocks and compare the two with `compare-evm.py` (Ethereum, Avalanche C-Chain, Celo, Kaia), `compare-bnb.py`, `compare-aptos.py`, or `compare-tron.py` (TRON; not yet run). `compare-tron.py` counts the rows the TRON stream cannot fill by design, such as fees and TRX that contracts move, as expected gaps, not differences. The Aptos README has a two-test procedure and the BNB README a three-test one, each with block ranges and the commands to clear the table between tests. The Avalanche and Celo READMEs each have three checks: the payload, a Run test on a known transaction with its expected rows, and a short-range compare; the Kaia README has the payload check and the short-range compare; the TRON README has the Run test.
 
 **SQL Explorer.** Both files run on the `evm-mainnet` cluster. Fill in the wallet placeholders and set `first_block` and `last_block`: for 2026, `first_block` is 24136053 in `evm/evm-sql-explorer.sql` and 73631159 in `bnb/bnb-sql-explorer.sql`.
 
@@ -202,7 +202,7 @@ The wallet lists in the Ethereum, Avalanche C-Chain, Celo, Kaia, BNB, and TRON f
 - Celo: USDC and USD₮, and USD₮'s fee currency adapter
 - Kaia: USD₮ and WKLAY
 - BNB Smart Chain: BSC-USD, USDC, WBNB, USD1, and FDUSD
-- TRON: USDT (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`). The TRON filter takes base58 addresses (`T...`) in both lists and has not been run yet
+- TRON: USDT (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`). The TRON filter takes base58 addresses (`T...`) in both lists
 
 Replace the wallets and assets with the ones to report on; each chain's README lists the test wallets to use for its stream tests.
 
