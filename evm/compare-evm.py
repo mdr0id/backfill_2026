@@ -7,11 +7,18 @@ The stream side is the data column of the stream's table, one message per line:
 
 The RPC side is evm-report.py's JSON Lines output for the same window: one run per wallet (--address), whose
 rows do not name the wallet, so each is given with its address, and a run for the tokens (--supply-tokens).
+Keep each run's stderr beside its output, with the same name ending .log (out/cmp_avax_supply.jsonl and
+out/cmp_avax_supply.log): the log's first line names the run's blocks.
 
 Checks:
-  blocks   every block in the stream's range arrived, each block's parent hash is the previous block's hash,
-           each block's payload had a receipt and a trace for every transaction, and the block hashes on the
-           RPC rows are the ones the stream saw
+  window   before anything else, that the stream holds every block of the RPC files' window once and no other
+           block. The window comes from each RPC file: the run line its log starts with, and its status rows,
+           which sit at the window's last block. Every file must show its first and last block, and all must
+           agree. Where not, the compare stops with "# result: NOT COMPARED" before reading any row: a table
+           left with another test's rows, a stream that has not finished, or overlapping deliveries would
+           otherwise read as missing blocks and rows on one side only
+  blocks   each block's parent hash is the previous block's hash, each block's payload had a receipt and a
+           trace for every transaction, and the block hashes on the RPC rows are the ones the stream saw
   rows     every transfer, fee, supply, and admin row pairs one for one with a row on the other side by its
            place on chain (transaction, log index or trace address, direction, asset, token id), and the
            fields both sides fill in agree
@@ -25,16 +32,20 @@ Usage
   python compare-evm.py --stream evm_stream.jsonl --supply evm_cmp_supply.jsonl \\
       --wallet 0x... evm_cmp_wallet1.jsonl --wallet 0x... evm_cmp_wallet2.jsonl
 
-Exits 1 when anything differs.
+Exits 1 when anything differs, or when the stream does not hold exactly the RPC files' blocks.
 """
 import argparse
 import json
+import os
+import re
 import sys
 from collections import Counter, defaultdict
+from itertools import islice
 
 RECORDS = ("transfer", "fee", "supply", "admin")
 SKIP = {"wallet", "discovered_by", "source", "balance_verified", "symbol_flags", "spam_suspect"}
 STREAM_MAY_LEAVE_NULL = {"symbol", "amount", "account"}
+WINDOW = re.compile(r"blocks (\d+)\.\.(\d+)")  # the run line of an evm-report.py log
 SHOW = 20  # differences printed per record type
 
 
@@ -76,6 +87,66 @@ def differences(stream_row, rpc_row):
     return out
 
 
+def run_window(path, rows):
+    """The first and last blocks a run's rows and log name, as sets: status rows sit at the window's last block,
+    and the log beside the file (same name, ending .log) starts with the run's blocks. A wallet run with no
+    activity and no flagged tokens has no rows, so the log is what names its window."""
+    firsts, lasts = set(), {row["block_number"] for row in rows if row["record"] == "status"}
+    log = os.path.splitext(path)[0] + ".log"
+    if os.path.exists(log):
+        with open(log) as f:
+            found = next(filter(None, map(WINDOW.search, f)), None)
+        if found:
+            firsts.add(int(found[1]))
+            lasts.add(int(found[2]))
+    return firsts, lasts
+
+
+def rpc_window(contents):
+    """The blocks every RPC file covers, or None, with the reasons printed, where a file does not show its
+    first or last block or the files disagree."""
+    firsts, lasts, ok = defaultdict(set), defaultdict(set), True
+    for path, rows in contents.items():
+        run_firsts, run_lasts = run_window(path, rows)
+        for label, ns in (("first", run_firsts), ("last", run_lasts)):
+            if not ns:
+                print(f"# error: {path} does not show the {label} block of its run: keep the log the run wrote "
+                      f"beside it ({os.path.splitext(path)[0]}.log)")
+                ok = False
+        for n in run_firsts:
+            firsts[n].add(path)
+        for n in run_lasts:
+            lasts[n].add(path)
+    for label, found in (("first", firsts), ("last", lasts)):
+        if len(found) > 1:
+            print(f"# error: the RPC files disagree on their {label} block: "
+                  + "; ".join(f"{n} in {', '.join(sorted(paths))}" for n, paths in sorted(found.items())))
+            ok = False
+    if not ok:
+        return None
+    return min(firsts), min(lasts)
+
+
+def check_coverage(msgs, first, last):
+    """Whether the stream holds each block of the RPC files' window once and no other block. Prints what it
+    found either way."""
+    counts = Counter(b["block_number"] for msg in msgs for b in msg.get("blocks", []))
+    if not counts:
+        sys.exit("No blocks in the stream file: check that the data column holds the filter's output.")
+    outside = sorted(n for n in counts if not first <= n <= last)
+    twice = sorted(n for n, c in counts.items() if c > 1)
+    missing = (last - first + 1) - (len(counts) - len(outside))
+    ready = not (outside or twice or missing)
+    print(f"# window: the RPC files cover blocks {first}..{last} ({last - first + 1}); the stream holds "
+          f"{min(counts)}..{max(counts)}, {len(outside)} blocks outside the window, {missing} of the window's "
+          f"blocks missing, {len(twice)} delivered more than once -> {'READY' if ready else 'NOT READY'}")
+    gaps = list(islice((n for n in range(first, last + 1) if n not in counts), SHOW + 1)) if missing else []
+    for label, ns in (("outside the window", outside), ("missing", gaps), ("delivered more than once", twice)):
+        if ns:
+            print(f"#   {label}: {', '.join(map(str, ns[:SHOW]))}{' ...' if len(ns) > SHOW else ''}")
+    return ready
+
+
 def check_blocks(msgs):
     """The stream's blocks by number, and whether they cover their range completely."""
     blocks, ok = {}, True
@@ -102,14 +173,14 @@ def check_blocks(msgs):
     return blocks, ok and not (missing or broken or incomplete)
 
 
-def load_rpc(args, first, last):
+def load_rpc(args, contents, first, last):
     """evm-report.py's rows in the stream's range by key. A token's admin and supply rows can come from more
     than one run (a wallet run also reports pauses of the tokens it moved), so each is kept once."""
     rows, outside, unexplained = defaultdict(list), Counter(), []
     runs = [(path, wallet.lower()) for wallet, path in args.wallet] + [(path, None) for path in args.supply]
     for path, wallet in runs:
         found = defaultdict(list)
-        for row in read_jsonl(path):
+        for row in contents[path]:
             if row["record"] == "unexplained":
                 unexplained.append(row)
             if row["record"] not in RECORDS:
@@ -142,6 +213,16 @@ def main():
         parser.error("give at least one --wallet or --supply run")
 
     msgs = list(messages(args.stream))
+    contents = {path: read_jsonl(path) for path in [path for _, path in args.wallet] + args.supply}
+    window = rpc_window(contents)
+    if not window:
+        print("# result: NOT COMPARED: the RPC files' blocks could not be told or differ (see the errors above); "
+              "run them again over the same window, keeping each run's log")
+        sys.exit(1)
+    if not check_coverage(msgs, *window):
+        print("# result: NOT COMPARED: the stream does not hold exactly the RPC files' blocks. Clear the stream's "
+              "table and run the stream over those blocks, or wait for it to finish, then export it again")
+        sys.exit(1)
     blocks, ok = check_blocks(msgs)
     first, last = min(blocks), max(blocks)
 
@@ -150,7 +231,7 @@ def main():
         for row in msg.get("rows", []):
             if row["record"] in RECORDS:
                 stream_rows[key(row, row.get("wallet"))].append(row)
-    rpc_rows, rpc_ok = load_rpc(args, first, last)
+    rpc_rows, rpc_ok = load_rpc(args, contents, first, last)
     ok = ok and rpc_ok
 
     wrong_hash = sorted({(row["block_number"], row["block_hash"]) for found in rpc_rows.values() for row in found
