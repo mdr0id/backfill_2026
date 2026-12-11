@@ -7,8 +7,10 @@ The wallet and token report for TRON, in the same row format as the Aptos, Ether
 | File | Approach |
 |---|---|
 | `tron-report.py` | Quicknode RPC: the TRON HTTP API and the endpoint's Ethereum-style JSON-RPC. Finds one wallet's or token's activity without scanning blocks. |
+| `tron-stream-filter.js` | Quicknode Streams filter for the Block with Receipts + Native Block dataset. Emits the rows the payload supports in `tron-report.py`'s format, and an `rpc_needed` row for each transaction whose fee or TRX amount must come from RPC. See Streams filter below. |
+| `compare-tron.py` | Compares the stream's rows with `tron-report.py`'s over the same blocks, counting the gaps the stream has by design apart from real differences. See Compare below. |
 
-Status: all three tests passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows.
+Status: all three tests of `tron-report.py` passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows. `tron-stream-filter.js` is a draft and has not been run in Streams yet, so `compare-tron.py` has not been run either.
 
 ## Requirements
 
@@ -93,6 +95,72 @@ Stderr prints:
 
   Stderr says so. USDT logs an event for every blacklisting and destruction, so its rows are complete either way.
 - **USDT issuance:** `Issue` and `Redeem` move the token owner's balance without naming it. They show in the supply report, not in the owner's wallet report.
+
+## Streams filter
+
+`tron-stream-filter.js` is a filter for a Quicknode Stream on TRON mainnet with the **Block with Receipts + Native Block** dataset (`block_with_receipts_native_block`). It sends one message per block: a `blocks` entry with the block's hash, parent hash, and payload counts, so Postgres can show that no block was skipped, and the block's rows in `tron-report.py`'s format (base58 addresses, hashes without `0x`).
+
+Use this dataset, not plain Block with Receipts. The EVM block shows a TRC-10 transfer's amount as the transaction's `value`, so without the native block a TRC-10 transfer looks like a TRX transfer, and stakes, contract types, and permission updates are not visible. A block that arrives without its native block has `missing_native` above 0 and its `payload_keys` recorded.
+
+Settings at the top of the file:
+- `WALLETS`: the wallets to report on, as base58check addresses. Empty as shipped.
+- `TOKENS`: the TRC-20 tokens whose every mint, burn, and admin event to report, with their symbol and decimals. USDT as shipped.
+
+Every call checks that each address in `WALLETS` and `TOKENS` survives a round trip to hex and back, so a mistyped address, or a SHA-256 the Streams runtime computes wrongly, stops the filter instead of writing wrong addresses.
+
+From the payload alone, the filter writes:
+- `transfer` rows for TRC-20 transfers, mints, and burns, including USDT `Issue`, `Redeem`, and `DestroyedBlackFunds`
+- `transfer` rows for the TRX a transaction's own contract moved: `TransferContract`, `call_value` on `TriggerSmartContract`, and stakes
+- `supply` rows for the listed tokens
+- `admin` rows for every admin event of the listed tokens, admin events naming a wallet from any contract, and `permissions_updated`
+- a `fee` row for each transaction a wallet sent, with `fee_sun` and `fee` null and the receipt's `receipt_gas_used`
+
+An `rpc_needed` row lists, per transaction, what the payload did not hold:
+
+| `needs` | What is missing | RPC that fills it |
+|---|---|---|
+| `fee` | The TRX burnt for energy and bandwidth. The receipt's `gasUsed` is energy, not TRX, and staked energy and free bandwidth cover part of the cost | `/wallet/gettransactioninfobyid` |
+| `trx_amount` | The TRX released by unstaking, unstake withdrawals, reward claims, cancelled unstakes, and contract types the filter does not list | `/wallet/getblockbalance` for the block |
+| `token_info` | Symbol and decimals of a token not in `TOKENS` | `eth_call` `symbol()` and `decimals()` |
+| `native_block` | The transaction had no native block, so TRX cannot be told from TRC-10 | `/wallet/gettransactionbyid` |
+
+Three things need RPC with no `rpc_needed` row to point at them:
+- **Internal TRX transfers:** TRX a contract sends to a wallet, including refunds to the sender. TRON Streams has no trace datasets and these transfers emit no logs, so only `tron-report.py`'s balance search and `getblockbalance` find them. Run it for every wallet over the whole window.
+- **State reads:** blacklist and pause changes with no event, pause events of tokens a wallet moved that are not in `TOKENS`, and the `status` rows.
+- **Reconciliation:** the balance change over the window against the rows found.
+
+Where the filter's rows and `tron-report.py`'s differ by design:
+- `tron-report.py` writes one TRX row per transaction, net of internal transfers; the filter writes the top-level amount only. They differ where a contract call also sent TRX back.
+- `tron-report.py` takes TRX counterparties from `getblockbalance` operations, so they can differ from the filter's.
+- The filter writes a `fee` row for every transaction a wallet sent. `tron-report.py` finds only those that changed the TRX balance or moved a token, so a transaction paid for entirely with free bandwidth and staked energy shows only in the stream.
+- The filter reports blacklist events naming a wallet from any contract. `tron-report.py` checks USDT, the tokens the wallet moved, and `--watch-tokens`.
+
+### Compare
+
+`compare-tron.py` reads the stream table's `data` column and `tron-report.py`'s output over the same blocks: one `--address` run per wallet and one `--supply-tokens` run for the filter's `TOKENS`, each run with `--start-block` and `--end-block` and its log kept beside it.
+
+```
+psql "$PG" -At -c "SELECT data FROM public.tron_stream ORDER BY (data->>'from_block_number')::bigint" > out/cmp_tron_stream.jsonl
+python tron/compare-tron.py --stream out/cmp_tron_stream.jsonl --supply out/cmp_tron_supply.jsonl --wallet T... out/cmp_tron_T....jsonl [--tokens T...,T...] [--watch-tokens T...,T...] [--show-expected]
+```
+
+- `--tokens` is the filter's `TOKENS` (default USDT, as the filter ships). `--watch-tokens` is what the wallet runs were given.
+- It stops with `NOT COMPARED` when the stream does not hold exactly the runs' blocks, or no supply run covers a token in `--tokens`.
+- It fails on parent-hash breaks, incomplete payloads, block hashes the two sides read differently, and a `MISMATCH` in a run's own reconciliation.
+- Rows pair by their place on chain. TRX rows pair by wallet and transaction, not direction, since `tron-report.py`'s are net of internal transfers. The stream's null fee, and null symbol and amount for tokens outside `TOKENS`, are not differences, and TRX counterparties are not compared.
+- A row on one side only, or a field difference, that the stream has by design counts as an expected gap under one of these reasons, not as a difference. `--show-expected` prints them.
+
+| Reason | Counted when |
+|---|---|
+| `internal_trx` | An RPC TRX row for a contract type whose amount the filter does not read, a contract call's TRX row whose amount or direction differs, or a stream contract-call TRX row with no RPC row (paid back within the transaction) |
+| `trx_amount` | An RPC TRX row for a transaction the stream marked `trx_amount` or `native_block` |
+| `stream_only_fee` | A stream `fee` row with no RPC row |
+| `state_read` | An RPC `admin` row found from state (`discovered_by` `state_change`) |
+| `token_not_listed` | An RPC `admin` or `supply` row of a token outside `--tokens` that names no wallet |
+| `admin_scope` | A stream USDT-style blacklist row naming a wallet, from a token `tron-report.py` did not check for it |
+
+- It prints the stream's `rpc_needed` rows counted by need, with how many an RPC row over the same transaction filled.
+- `# result: MATCH` means no differences beyond the expected gaps. Otherwise the result is `DIFFERENCES`.
 
 ## Tests
 
