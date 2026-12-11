@@ -13,11 +13,9 @@ const CHAIN = "bsc";
 const NATIVE = "BNB";
 const SOURCE = "Quicknode Streams";
 const ZERO = "0x" + "0".repeat(40);
-/* The wallets to report on, lowercase, one address string per line. These are the public test wallets from the
-   README; replace them with the wallets to report on. */
 const WALLETS = new Set([
-  "0x41831c533cbd2cc63e6c3b7866faa5a18721c9ba",  /* EIP-7702 wallet; claimed unbonded BNB (stream test S1) */
-  "0x5227f603c1ee34ce3c06efe6477003bdfccb2f8c",  /* frozen by USD1 and FDUSD (stream test S2) */
+  /* The wallets to report on, lowercase, one address string per line, for example "0x1234...abcd",
+     For a stream test, use the test's wallets from the README. */
 ]);
 /* Tokens whose every mint, burn, admin event, and non-routine call to report. symbol must match the contract's
    symbol(). zeroIsHolder: the token credits the zero address on a Transfer to it instead of burning, so those

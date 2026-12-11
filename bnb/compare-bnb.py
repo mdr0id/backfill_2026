@@ -8,16 +8,23 @@ The stream side is the data column of the stream's table, one message per line:
 The RPC side is bnb-report.py's JSON Lines output over exactly the stream's blocks (--start-block and
 --end-block): one --address run per wallet in the filter's WALLETS, whose rows do not name the wallet, so each
 is given with its address, and a --supply-tokens run for the filter's TOKENS. bnb-admin-state.py runs over
-the same blocks can be added with --admin-state.
+the same blocks can be added with --admin-state. Keep each run's stderr beside its output, with the same name
+ending .log (out/cmp_s1_supply.jsonl and out/cmp_s1_supply.log): the log's first line names the run's blocks.
 
 Checks:
+  window   before anything else, that the stream holds every block of the RPC files' window once and no other
+           block. The window comes from each RPC file: its status rows sit at the window's last block, its
+           stake_status and admin_state rows name the block before the window and its last block, and its log
+           starts with the run's blocks. Every file must show its first and last block, and all must agree.
+           Where not, the compare stops with "# result: NOT COMPARED" before reading any row: a table left
+           with another test's rows, a stream that has not finished, or overlapping deliveries would otherwise
+           read as missing blocks and rows on one side only
   runs     every RPC file has rows, and each wallet run is for the wallet given with it: a complete
            bnb-report.py --address run always ends with the StakeHub status row naming its wallet, and a
            --supply-tokens run with a status row per token. An empty file is a run that failed (see its log),
            and would otherwise read as a wallet with no activity
-  blocks   every block in the stream's range arrived, each block's parent hash is the previous block's hash,
-           each block's payload had a receipt and a trace for every transaction, and the block hashes on the
-           RPC rows are the ones the stream saw
+  blocks   each block's parent hash is the previous block's hash, each block's payload had a receipt and a
+           trace for every transaction, and the block hashes on the RPC rows are the ones the stream saw
   rows     every transfer, fee, supply, admin, and staking row pairs one for one with a row on the other side
            by its place on chain (transaction, log index or trace address, direction, asset, token id), and
            the fields both sides fill in agree
@@ -40,19 +47,22 @@ Usage
       --wallet 0x... bnb_cmp_wallet1.jsonl --wallet 0x... bnb_cmp_wallet2.jsonl \\
       [--admin-state bnb_cmp_admin_state.jsonl]
 
-Exits 1 when anything differs.
+Exits 1 when anything differs, or when the stream does not hold exactly the RPC files' blocks.
 """
 import argparse
 import json
+import os
 import re
 import sys
 from collections import Counter, defaultdict
+from itertools import islice
 
 RECORDS = ("transfer", "fee", "supply", "admin", "staking")
 SKIP = {"wallet", "discovered_by", "source", "balance_verified", "symbol_flags", "spam_suspect"}
 STREAM_MAY_LEAVE_NULL = {"symbol", "amount", "credit_contract", "credit_contract_to"}
 ZERO = "0x" + "0" * 40
 ADDRESS = re.compile(r"0x[0-9a-f]{40}")
+WINDOW = re.compile(r"blocks (\d+)\.\.(\d+)")  # the run line of a bnb-report.py or bnb-admin-state.py log
 SHOW = 20  # differences printed per record type
 
 
@@ -92,6 +102,79 @@ def differences(stream_row, rpc_row):
         if s != r:
             out[field] = {"stream": s, "rpc": r}
     return out
+
+
+def run_window(path, rows):
+    """The first and last blocks a run's rows and log name, as sets: status rows sit at the window's last
+    block, stake_status and admin_state rows name the block before the window and its last block, and the log
+    beside the file (same name, ending .log) starts with the run's blocks."""
+    firsts, lasts = set(), set()
+    for row in rows:
+        if row["record"] == "status":
+            lasts.add(row["block_number"])
+        elif row["record"] == "stake_status":
+            firsts.add(row["start_block_number"] + 1)
+            lasts.add(row["block_number"])
+        elif row["record"] == "admin_state":
+            firsts.add(row["block_start"] + 1)
+            lasts.add(row["block_end"])
+    log = os.path.splitext(path)[0] + ".log"
+    if os.path.exists(log):
+        with open(log) as f:
+            found = next(filter(None, map(WINDOW.search, f)), None)
+        if found:
+            firsts.add(int(found[1]))
+            lasts.add(int(found[2]))
+    return firsts, lasts
+
+
+def rpc_window(contents):
+    """The blocks every RPC file covers, or None, with the reasons printed, where a file is empty, does not
+    show its first or last block, or the files disagree."""
+    firsts, lasts, ok = defaultdict(set), defaultdict(set), True
+    for path, rows in contents.items():
+        if not rows:
+            print(f"# error: {path} has no rows: the run failed or was cut short; check its log")
+            ok = False
+            continue
+        run_firsts, run_lasts = run_window(path, rows)
+        for label, ns in (("first", run_firsts), ("last", run_lasts)):
+            if not ns:
+                print(f"# error: {path} does not show the {label} block of its run: keep the log the run wrote "
+                      f"beside it ({os.path.splitext(path)[0]}.log)")
+                ok = False
+        for n in run_firsts:
+            firsts[n].add(path)
+        for n in run_lasts:
+            lasts[n].add(path)
+    for label, found in (("first", firsts), ("last", lasts)):
+        if len(found) > 1:
+            print(f"# error: the RPC files disagree on their {label} block: "
+                  + "; ".join(f"{n} in {', '.join(sorted(paths))}" for n, paths in sorted(found.items())))
+            ok = False
+    if not ok:
+        return None
+    return min(firsts), min(lasts)
+
+
+def check_coverage(msgs, first, last):
+    """Whether the stream holds each block of the RPC files' window once and no other block, as the table
+    check in step 5 of the README does. Prints what it found either way."""
+    counts = Counter(b["block_number"] for msg in msgs for b in msg.get("blocks", []))
+    if not counts:
+        sys.exit("No blocks in the stream file: check that the data column holds the filter's output.")
+    outside = sorted(n for n in counts if not first <= n <= last)
+    twice = sorted(n for n, c in counts.items() if c > 1)
+    missing = (last - first + 1) - (len(counts) - len(outside))
+    ready = not (outside or twice or missing)
+    print(f"# window: the RPC files cover blocks {first}..{last} ({last - first + 1}); the stream holds "
+          f"{min(counts)}..{max(counts)}, {len(outside)} blocks outside the window, {missing} of the window's "
+          f"blocks missing, {len(twice)} delivered more than once -> {'READY' if ready else 'NOT READY'}")
+    gaps = list(islice((n for n in range(first, last + 1) if n not in counts), SHOW + 1)) if missing else []
+    for label, ns in (("outside the window", outside), ("missing", gaps), ("delivered more than once", twice)):
+        if ns:
+            print(f"#   {label}: {', '.join(map(str, ns[:SHOW]))}{' ...' if len(ns) > SHOW else ''}")
+    return ready
 
 
 def check_blocks(msgs):
@@ -138,14 +221,13 @@ def check_run(path, wallet, rows):
     return True
 
 
-def load_rpc(args, first, last):
+def load_rpc(args, contents, first, last):
     """bnb-report.py's rows in the stream's range. Returns the rows by key, the admin rows found from state,
     the tokens the supply runs covered, and whether every run was complete and every row fell inside the
     stream's blocks with nothing left unexplained. A token's admin and supply rows can come from more than one
     run (a wallet run also reports pauses of the tokens it moved), so each is kept once."""
     rows, state, outside, unexplained = defaultdict(list), [], Counter(), []
     runs = [(path, wallet.lower()) for wallet, path in args.wallet] + [(path, None) for path in args.supply]
-    contents = {path: read_jsonl(path) for path, _ in runs}
     complete = all([check_run(path, wallet, contents[path]) for path, wallet in runs])
     supply_tokens = set()
     for path in args.supply:
@@ -270,6 +352,16 @@ def main():
                          "(0x and 40 hex characters)")
 
     msgs = list(messages(args.stream))
+    contents = {path: read_jsonl(path) for path in [path for _, path in args.wallet] + args.supply}
+    window = rpc_window({**contents, **{path: read_jsonl(path) for path in args.admin_state}})
+    if not window:
+        print("# result: NOT COMPARED: the RPC files' blocks could not be told or differ (see the errors above); "
+              "run them again with the same --start-block and --end-block, keeping each run's log")
+        sys.exit(1)
+    if not check_coverage(msgs, *window):
+        print("# result: NOT COMPARED: the stream does not hold exactly the RPC files' blocks. Clear the stream's "
+              "table and run the stream over those blocks, or wait for it to finish, then export it again")
+        sys.exit(1)
     blocks, ok = check_blocks(msgs)
     first, last = min(blocks), max(blocks)
 
@@ -280,7 +372,7 @@ def main():
                 calls.append(row)
             elif row["record"] in RECORDS:
                 stream_rows[key(row, row.get("wallet") if row["record"] in ("transfer", "fee") else None)].append(row)
-    rpc_rows, state_rows, supply_tokens, rpc_ok = load_rpc(args, first, last)
+    rpc_rows, state_rows, supply_tokens, rpc_ok = load_rpc(args, contents, first, last)
     ok = ok and rpc_ok
 
     wrong_hash = sorted({(row["block_number"], row["block_hash"]) for found in rpc_rows.values() for row in found

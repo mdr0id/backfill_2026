@@ -1,25 +1,37 @@
-/* Ethereum "Block with Receipts + debug_traces" filter for the wallet and token report.
+/* Ethereum "Block with Receipts + debug_trace" filter for the wallet and token report.
    Emits the same transfer, fee, supply, and admin rows as evm-report.py, one message per block, so the two
    can be compared row for row in Postgres. What needs state reads stays with evm-report.py: status rows,
    balance_verified, symbol_flags, and the USDT owner behind Issue and Redeem (account is null there).
    Every block gets a message, rows or not, with its hash, parent hash, and payload counts, so Postgres
-   can show that no block was skipped and that each block's payload was complete. */
+   can show that no block was skipped and that each block's payload was complete.
+   Avalanche C-Chain, Celo, and Kaia have their own filters in their folders, with the same code below their
+   settings. The settings below this comment are what differs, and on Ethereum feeRow also computes burnt_wei. */
 const CHAIN = "ethereum";
-const SOURCE = "Quicknode Streams";
-const ZERO = "0x" + "0".repeat(40);
+const NATIVE = "ETH";
 const WALLETS = new Set([
   /* The wallets to report on, lowercase, one address string per line, for example "0x1234...abcd", */
 ]);
 /* Tokens whose every mint, burn, and admin event to report. zeroIsHolder: the token credits the zero address
    on a Transfer to it instead of burning, so those Transfers are sent_to_zero (evm-report.py judges this from the
-   zero address's balance). wrapped: Deposit and Withdrawal mint and burn it. */
+   zero address's balance). wrapped: Deposit and Withdrawal mint and burn it. symbol is what the contract's
+   symbol() returns, which evm-report.py reports. */
 const TOKENS = {
   "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": {symbol: "USDC", decimals: 6},
   "0xdac17f958d2ee523a2206206994597c13d831ec7": {symbol: "USDT", decimals: 6, zeroIsHolder: true},
   "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": {symbol: "WETH", decimals: 18, zeroIsHolder: true, wrapped: true},
   "0x6c3ea9036406852006290770bedfcaba0e23a0e8": {symbol: "PYUSD", decimals: 6},
 };
+/* A native coin that is also an ERC-20 (Celo): its Transfer events are native movements. None on Ethereum. */
+const NATIVE_TOKEN = null;
+/* Celo's fee currencies (CIP-64). None on Ethereum. */
+const FEE_CURRENCY_ACCOUNT = null;
+const FEE_TOKENS = {};
+/* Kaia's fee payers, which the payload does not carry. Not on Ethereum. */
+const FEE_DELEGATION = false;
 
+/* ---------- the same as the Avalanche, Celo, and Kaia filters from here on, except burnt_wei in feeRow ---------- */
+const SOURCE = "Quicknode Streams";
+const ZERO = "0x" + "0".repeat(40);
 const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const TRANSFER_SINGLE = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
 const TRANSFER_BATCH = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb";
@@ -48,6 +60,8 @@ const ADMIN_EVENTS = {
   "0x1aa660498c83ea285bc55e4cfc00afcaa7120798db87b74f3c0d7c6e001bc392": ["FreezeAddress", "frozen"],
   "0x150465b020dfc06a59269da94ed66db9b65a516cf4fdd5f583b0f12752339bbe": ["UnfreezeAddress", "unfrozen"],
   "0xfc5960f1c5a5d2b60f031bf534af053b1bf7d9881989afaeb8b1d164db23aede": ["FrozenAddressWiped", "frozen_funds_wiped"],
+  "0x406bbf2d8d145125adf1198d2cf8a67c66cc4bb0ab01c37dccd4f7c0aae1e7c7": ["BlockPlaced", "blacklisted"],
+  "0x665918c9e02eb2fd85acca3969cb054fc84c138e60ec4af22ab6ef2fd4c93c27": ["BlockReleased", "unblacklisted"],
 };
 const CALL_TYPES = new Set(["CALL", "CREATE", "CREATE2", "SELFDESTRUCT"]);
 
@@ -142,10 +156,14 @@ function parseTx(tx, receipt, frame, block) {
   /* Without a trace only the transaction's own value is seen; evm-report.py falls back the same way. */
   const transfers = (frame ? callLegs(frame, [], []) : topLegs(tx, receipt)).map(leg => ({
     record: "transfer", wallet: leg.wallet, ...base, direction: leg.direction, kind: "transfer", asset: "native",
-    standard: "native", symbol: "ETH", token_id: null, amount_base_units: leg.value.toString(),
+    standard: "native", symbol: NATIVE, token_id: null, amount_base_units: leg.value.toString(),
     amount: scaled(leg.value, 18), counterparty: leg.counterparty, via: leg.via, event: null, log_index: null,
     trace_address: leg.path}));
   const supply = [], admin = [];
+  /* A fee paid in a fee currency (Celo) charges its token with a Transfer from the sender to FEE_CURRENCY_ACCOUNT
+     before the transaction runs, and refunds the unused part with a Transfer back after it. */
+  const feeCurrency = FEE_CURRENCY_ACCOUNT && tx.feeCurrency ? lower(tx.feeCurrency) : null;
+  let chargedToken = null;
   for (const log of receipt.logs || []) {
     if (log.removed) continue;
     const asset = lower(log.address), token = TOKENS[asset], logIndex = num(log.logIndex);
@@ -153,6 +171,7 @@ function parseTx(tx, receipt, frame, block) {
     for (const m of moves) {
       let kind = moveKind(m.from, m.to);
       if (kind === "burn" && event === "Transfer" && m.from !== ZERO && token && token.zeroIsHolder) kind = "sent_to_zero";
+      if (feeCurrency && m.from === base.sender && m.to === FEE_CURRENCY_ACCOUNT) chargedToken = asset;
       const decimals = m.standard === "erc20" ? (token ? token.decimals : null) : 0;
       const moved = {asset, standard: m.standard, symbol: token ? token.symbol : null,
         token_id: m.tokenId === null ? null : m.tokenId.toString(), amount_base_units: m.amount.toString(),
@@ -162,10 +181,21 @@ function parseTx(tx, receipt, frame, block) {
          so the row is flagged, not dropped; evm-report.py's balance_verified is what confirms it. */
       const spamSuspect = m.from === asset;
       for (const [direction, wallet, counterparty] of [["in", m.to, m.from], ["out", m.from, m.to]]) {
-        if (WALLETS.has(wallet)) {
-          transfers.push({record: "transfer", wallet, ...base, direction, kind: kind || "transfer", ...moved,
-            counterparty, via: "log", event, log_index: logIndex, trace_address: null, spam_suspect: spamSuspect});
+        if (!WALLETS.has(wallet)) continue;
+        if (asset === NATIVE_TOKEN) {
+          /* The native coin moved through its token contract: a native movement, as evm-report.py reports it. */
+          transfers.push({record: "transfer", wallet, ...base, direction, kind: "transfer", asset: "native",
+            standard: "native", symbol: NATIVE, token_id: null, amount_base_units: m.amount.toString(),
+            amount: scaled(m.amount, 18), counterparty, via: "log", event: "Transfer", log_index: logIndex,
+            trace_address: null, token_contract: NATIVE_TOKEN});
+          continue;
         }
+        let legKind = kind || "transfer";
+        if (feeCurrency && counterparty === FEE_CURRENCY_ACCOUNT && wallet === base.sender) {
+          legKind = direction === "out" ? "fee_charge" : "fee_refund";
+        }
+        transfers.push({record: "transfer", wallet, ...base, direction, kind: legKind, ...moved,
+          counterparty, via: "log", event, log_index: logIndex, trace_address: null, spam_suspect: spamSuspect});
       }
       if (token && kind) {
         supply.push({record: "supply", chain: CHAIN, tx_hash: tx.hash, block_number: base.block_number,
@@ -187,7 +217,9 @@ function parseTx(tx, receipt, frame, block) {
   /* A fee row for each wallet that sent the transaction or moved something in it. */
   const payers = new Set(transfers.map(r => r.wallet));
   if (WALLETS.has(base.sender)) payers.add(base.sender);
-  const fees = [...payers].map(wallet => feeRow(tx, receipt, block, base, wallet));
+  const feeToken = feeCurrency ? FEE_TOKENS[feeCurrency] || chargedToken || feeCurrency : null;
+  const fees = [...payers].map(wallet => feeRow(tx, receipt, block, base, wallet,
+    transfers.filter(r => r.wallet === wallet), feeToken));
   return [...transfers, ...fees, ...supply, ...admin];
 }
 
@@ -257,9 +289,9 @@ function moveKind(from, to) {
 }
 
 function adminEvent(log) {
-  /* subject is the address the action applies to (the account blacklisted or frozen, or the new owner,
-     proxy admin, or implementation); previous is the old owner or proxy admin. Either can sit in the
-     topics or the data, depending on whether the contract indexed it. */
+  /* subject is the address the action applies to (the account blacklisted, blocked, or frozen, or the new owner,
+     proxy admin, or implementation); previous is the old owner or proxy admin. Either can sit in the topics or
+     the data, depending on whether the contract indexed it. */
   const t = (log.topics || []).map(lower);
   const known = t.length ? ADMIN_EVENTS[t[0]] : null;
   if (!known) return null;
@@ -272,16 +304,38 @@ function adminEvent(log) {
   return {event, action, subject: addrs[0] || null, previous: null};
 }
 
-function feeRow(tx, receipt, block, base, wallet) {
-  /* Ethereum burns the base fee (EIP-1559) and the blob fee (EIP-4844). */
+function feeRow(tx, receipt, block, base, wallet, walletRows, feeToken) {
+  /* evm-report.py's fee row. Ethereum burns the base fee (EIP-1559) and the blob fee (EIP-4844); the other
+     filters leave burnt_wei null, as evm-report.py does off Ethereum. feeToken is the token a Celo fee currency
+     charged, or null for a native fee. */
   const gasUsed = big(receipt.gasUsed), price = big(receipt.effectiveGasPrice || tx.gasPrice);
   const baseFee = big(block.baseFeePerGas), blob = big(receipt.blobGasUsed) * big(receipt.blobGasPrice);
-  const fee = gasUsed * price + blob;
-  return {record: "fee", wallet, ...base, payer: base.sender, fee_wei: fee.toString(), fee: scaled(fee, 18),
-    fee_symbol: "ETH", fee_detail: {gas_used: Number(gasUsed), effective_gas_price: Number(price),
+  const l1 = big(receipt.l1Fee), fee = gasUsed * price + blob + l1;
+  const row = {record: "fee", wallet, ...base, payer: base.sender, fee_wei: fee.toString(), fee: scaled(fee, 18),
+    fee_symbol: feeToken ? null : NATIVE, fee_detail: {gas_used: Number(gasUsed), effective_gas_price: Number(price),
       base_fee_per_gas: Number(baseFee), burnt_wei: (gasUsed * baseFee + blob).toString(),
-      priority_wei: (gasUsed * (price - baseFee)).toString(), blob_fee_wei: blob.toString(), l1_fee_wei: "0",
-      tx_type: num(tx.type), fee_currency: null}};
+      priority_wei: (gasUsed * (price - baseFee)).toString(), blob_fee_wei: blob.toString(),
+      l1_fee_wei: l1.toString(), tx_type: num(tx.type), fee_currency: tx.feeCurrency || null}};
+  if (!feeToken) {
+    Object.assign(row, {fee_token: "native", fee_token_symbol: NATIVE, fee_token_amount_base_units: row.fee_wei,
+      fee_token_amount: row.fee});
+  } else {
+    /* The exact amount is the wallet's fee_charge less its fee_refund, which only the sender has; for any other
+       wallet it is null, as in evm-report.py. */
+    const moves = walletRows.filter(r => (r.kind === "fee_charge" || r.kind === "fee_refund") && r.asset === feeToken);
+    const amount = moves.length
+      ? moves.reduce((s, r) => s + BigInt(r.amount_base_units) * (r.kind === "fee_charge" ? 1n : -1n), 0n) : null;
+    const token = TOKENS[feeToken];
+    Object.assign(row, {fee_token: feeToken, fee_token_symbol: token ? token.symbol : null,
+      fee_token_amount_base_units: amount === null ? null : amount.toString(),
+      fee_token_amount: amount === null || !token ? null : scaled(amount, token.decimals)});
+  }
+  if (FEE_DELEGATION) {
+    /* The payload carries Kaia's transactions in their eth form, which drops the fee payer, so these stay null and
+       payer is the sender; evm-report.py fills them from kaia_getBlockByNumber. See the Kaia README. */
+    Object.assign(row, {fee_payer: null, fee_payer_ratio: null, fee_payer_wei: null, sender_fee_wei: null});
+  }
+  return row;
 }
 
 function withdrawalRows(block) {
@@ -293,7 +347,7 @@ function withdrawalRows(block) {
     rows.push({record: "transfer", wallet, chain: CHAIN, tx_hash: null, block_number: num(block.number),
       block_hash: block.hash, timestamp_utc: iso(block.timestamp), success: true, sender: null, to: wallet,
       method_id: null, discovered_by: "stream", source: SOURCE, direction: "in", kind: "withdrawal",
-      asset: "native", standard: "native", symbol: "ETH", token_id: null, amount_base_units: amount.toString(),
+      asset: "native", standard: "native", symbol: NATIVE, token_id: null, amount_base_units: amount.toString(),
       amount: scaled(amount, 18), counterparty: null, via: "beacon_withdrawal", event: null, log_index: null,
       trace_address: null, withdrawal_index: num(w.index)});
   }

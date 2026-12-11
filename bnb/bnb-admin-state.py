@@ -55,6 +55,29 @@ DEFAULT_START = "2026-01-01T00:00:00Z"
 ZERO = "0x" + "0" * 40
 SESSION = requests.Session()
 
+
+class EndpointError(Exception):
+    """A connection failure, described without the endpoint URL, which holds the token."""
+
+
+class EndpointHTTPError(requests.HTTPError):
+    """An HTTP error status, described without the endpoint URL, which holds the token."""
+
+
+def safely(send, *args, **kwargs):
+    """send(*args, **kwargs), with a connection failure described without the URL."""
+    try:
+        return send(*args, **kwargs)
+    except requests.RequestException as e:
+        raise EndpointError(f"{type(e).__name__} reaching the endpoint") from None  # its message holds the URL
+
+
+def raise_for_status(resp):
+    """raise_for_status(resp), with a message that leaves out the URL."""
+    if resp.status_code >= 400:
+        raise EndpointHTTPError(f"HTTP {resp.status_code} from the endpoint", response=resp)
+
+
 OWNER = "0x8da5cb5b"   # owner()
 PAUSED = "0x5c975abb"  # paused()
 SYMBOL = "0x95d89b41"  # symbol()
@@ -98,12 +121,12 @@ def endpoint():
 
 def rpc(url, method, *params, retries=6):
     for attempt in range(retries):
-        resp = SESSION.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)},
+        resp = safely(SESSION.post, url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)},
                             timeout=120)
         if resp.status_code == 429 or resp.status_code >= 500:
             time.sleep(2 ** attempt)  # rate limited or upstream error: back off and retry
             continue
-        resp.raise_for_status()
+        raise_for_status(resp)
         body = resp.json()
         if "error" in body:
             raise RuntimeError(f"{method}: {body['error']}")

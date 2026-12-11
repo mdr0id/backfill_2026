@@ -358,7 +358,7 @@ Two short tests, each around one of the freezes found in section 1, so that both
 
 Run them one at a time into an empty table: `compare-aptos.py` checks that the stream's blocks are contiguous, so two separate ranges in one table read as missing blocks.
 
-**1. Set up the shell.** From the `share` folder:
+**1. Set up the shell.** From the repository root:
 
 ```
 export QN_APTOS_URL=https://<name>.aptos-mainnet.quiknode.pro/<token>/
