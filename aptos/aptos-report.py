@@ -122,6 +122,29 @@ MAX_CHAIN = 3  # objects followed from the metadata object's owner toward the pa
 SESSION = requests.Session()
 
 
+class EndpointError(Exception):
+    """A connection failure, described without the endpoint URL, which holds the token."""
+
+
+class EndpointHTTPError(requests.HTTPError):
+    """An HTTP error status, described without the endpoint URL, which holds the token."""
+
+
+def safely(send, *args, **kwargs):
+    """send(*args, **kwargs), with a connection failure described without the URL."""
+    try:
+        return send(*args, **kwargs)
+    except requests.RequestException as e:
+        raise EndpointError(f"{type(e).__name__} reaching the endpoint") from None  # its message holds the URL
+
+
+def raise_for_status(resp):
+    """raise_for_status(resp), with a message that leaves out the URL."""
+    if resp.status_code >= 400:
+        raise EndpointHTTPError(f"HTTP {resp.status_code} from the endpoint", response=resp)
+
+
+
 # ---------- helpers ----------
 
 def aptos_url():
@@ -133,12 +156,12 @@ def aptos_url():
 
 def http(method, url, retries=6, **kwargs):
     for attempt in range(retries):
-        resp = SESSION.request(method, url, timeout=60, **kwargs)
+        resp = safely(SESSION.request, method, url, timeout=60, **kwargs)
         if resp.status_code != 429 and resp.status_code < 500:
-            resp.raise_for_status()
+            raise_for_status(resp)
             return resp.json()
         time.sleep(2 ** attempt)  # rate limited or upstream error: back off and retry
-    resp.raise_for_status()
+    raise_for_status(resp)
 
 
 def apt(addr):
