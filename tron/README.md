@@ -102,6 +102,11 @@ Stderr prints:
 
 Use this dataset, not plain Block with Receipts. The EVM block shows a TRC-10 transfer's amount as the transaction's `value`, so without the native block a TRC-10 transfer looks like a TRX transfer, and stakes, contract types, and permission updates are not visible. A block that arrives without its native block has `missing_native` above 0 and its `payload_keys` recorded.
 
+Start the stream at block 78854231, the first block of 2026. On 2026-12-11 a Quicknode TRON endpoint served it on both APIs:
+- `/wallet/getblockbynum`: block ID `0000000004b338578474ba7a2a5fd3f2e19d303cb79f30d0b8e05ee361607b33`, timestamp 1767225600000 (2026-01-01 00:00:00 UTC), 168 transactions.
+- `eth_getBlockByNumber` on `/jsonrpc`: the same hash with `0x`, timestamp `0x6955b900` (the same second), 168 transactions.
+- Its parent, block 78854230, has the block ID that 78854231 names as its parent hash, and timestamp 1767225597000 (2025-12-31 23:59:57 UTC).
+
 Settings at the top of the file:
 - `WALLETS`: the wallets to report on, as base58check addresses. Empty as shipped.
 - `TOKENS`: the TRC-20 tokens whose every mint, burn, and admin event to report, with their symbol and decimals. USDT as shipped.
