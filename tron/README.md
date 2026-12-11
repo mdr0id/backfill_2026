@@ -10,7 +10,7 @@ The wallet and token report for TRON, in the same row format as the Aptos, Ether
 | `tron-stream-filter.js` | Quicknode Streams filter for the Block with Receipts + Native Block dataset. Emits the rows the payload supports in `tron-report.py`'s format, and an `rpc_needed` row for each transaction whose fee or TRX amount must come from RPC. See Streams filter below. |
 | `compare-tron.py` | Compares the stream's rows with `tron-report.py`'s over the same blocks, counting the gaps the stream has by design apart from real differences. See Compare below. |
 
-Status: all three tests of `tron-report.py` passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows. `tron-stream-filter.js` passed its Run test on block 86880010 on 2026-12-11, with and without the native block (see Run test below). `compare-tron.py` has not been run yet: it needs a short stream into Postgres and `tron-report.py` runs over the same blocks.
+Status: all three tests of `tron-report.py` passed on 2026-12-08; the Results table below has the details. The test endpoint served `eth_call` only at the latest block, so token balances and `totalSupply` were not reconciled over the window (see Limits). Not yet tested: a USDT `Issue` or `Redeem`, an ownership change, and an account permission update, since none happened in the test windows. `tron-stream-filter.js` passed its Run test on block 86880010 on 2026-12-11, with and without the native block (see Run test below). The same day, `compare-tron.py` matched the stream's rows with `tron-report.py`'s over blocks 86880010 to 86880109 (see Compare results below).
 
 ## Requirements
 
@@ -172,6 +172,23 @@ python tron/compare-tron.py --stream out/cmp_tron_stream.jsonl --supply out/cmp_
 
 - It prints the stream's `rpc_needed` rows counted by need, with how many an RPC row over the same transaction filled.
 - `# result: MATCH` means no differences beyond the expected gaps. Otherwise the result is `DIFFERENCES`.
+
+### Compare results
+
+On 2026-12-11 the filter streamed blocks 86880010 to 86880109 (100 blocks) into Postgres, with the two Run test wallets in `WALLETS` and USDT in `TOKENS`. `tron-report.py` ran over the same blocks with `--start-block` and `--end-block`: once per wallet and once with `--supply-tokens` for USDT.
+
+| Check | Result |
+|---|---|
+| Window | `READY`: the stream holds exactly the runs' 100 blocks, none outside the window, missing, or delivered twice |
+| Blocks | 100 of 100, 0 parent-hash breaks, 0 incomplete payloads |
+| `transfer` | 5 of 5 matched, 0 fields differ: the 20 USDT transfer in block 86880010 for both wallets, and three USDT transfers into `THbMEHq7xC8kCUNcG75PCSZhVLFNHBYxvm` of 1,001.000000, 420.000000, and 55.109049 USDT in blocks 86880064, 86880075, and 86880081 |
+| `fee` | 1 of 1 matched: `TUTcqhDBRgZtvThaA68URxg5qRTRPdSBcZ`'s transaction in block 86880010, which `tron-report.py` gives a `fee_sun` of 0 |
+| `supply`, `admin` | 0 rows on either side: no USDT mint, burn, or admin event in the range |
+| `rpc_needed` | 1 transaction asking for `fee`, filled by the RPC `fee` row |
+| Expected gaps | None |
+| Result | `MATCH` |
+
+The range held only USDT transfers and one fee, so no expected gap was exercised. Not yet compared: TRX transfers, stakes, permission updates, TRC-10 transfers, mints, burns, and admin events.
 
 ## Tests
 
