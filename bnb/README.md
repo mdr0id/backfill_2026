@@ -471,9 +471,9 @@ S3 is the first stream test with a logged admin event; S1 and S2 had none. The u
 
 **Input checks, on the S2 files:** `bnb-report.py --address` with an Aptos address stopped with the address error before any request; `compare-bnb.py` with the W1 and W2 files swapped printed both `has no status row` errors, each naming the wallet the file belongs to, and `# result: DIFFERENCES`; with the files paired correctly it printed `# result: MATCH`. These checks were added after an S2 run in which `W1` still held an Aptos wallet from another session: the W1 run stopped on its first request and wrote no rows, and the compare at the time read the empty file as a wallet with no activity.
 
-**Run test outputs.** The two `BNBCHAIN_MAINNET-BLOCK_WITH_RECEIPTS_DEBUG_TRACE-<block>.json` files in this folder are the filter's output for one block each, from the dashboard's Run test:
+**Run test outputs.** The filter's Run test in the dashboard was also run on one block from each of S2 and S3:
 - **Block 130552374 (S2):** `untraced` 0, with a receipt and a trace for each of the block's 60 transactions. It also showed `balanceOf` calls into USDC, USDT, and WBNB as `call` rows; the filter now counts reads made with `CALL` as routine, and the S2 stream had none.
-- **Block 90773092 (S3):** `untraced` 0, with a receipt and a trace for each of the block's 104 transactions, at 2026-04-05 13:59:51 UTC. It holds USD1's `Upgraded` `admin` row and the `upgradeToAndCall` `call` row above, and the block's WBNB mint and burn `supply` rows.
+- **Block 90773092 (S3):** `untraced` 0, with a receipt and a trace for each of the block's 104 transactions, at 2026-04-05 13:59:51 UTC. It held USD1's `Upgraded` `admin` row and the `upgradeToAndCall` `call` row above, and the block's WBNB mint and burn `supply` rows.
 
 These outputs were taken while the filter shipped with W1 and W2 in `WALLETS`; it now ships empty.
 
