@@ -42,6 +42,29 @@ BLOCKS_PER_DAY = 192_000            # 0.45-second blocks since the Fermi hard fo
 SESSION = requests.Session()
 
 
+class EndpointError(Exception):
+    """A connection failure, described without the endpoint URL, which holds the token."""
+
+
+class EndpointHTTPError(requests.HTTPError):
+    """An HTTP error status, described without the endpoint URL, which holds the token."""
+
+
+def safely(send, *args, **kwargs):
+    """send(*args, **kwargs), with a connection failure described without the URL."""
+    try:
+        return send(*args, **kwargs)
+    except requests.RequestException as e:
+        raise EndpointError(f"{type(e).__name__} reaching the endpoint") from None  # its message holds the URL
+
+
+def raise_for_status(resp):
+    """raise_for_status(resp), with a message that leaves out the URL."""
+    if resp.status_code >= 400:
+        raise EndpointHTTPError(f"HTTP {resp.status_code} from the endpoint", response=resp)
+
+
+
 def bsc_url():
     url = os.environ.get("QN_BSC_URL", "").strip().removeprefix("curl ").strip().strip("'\"")
     if not url.startswith(("http://", "https://")):
@@ -52,15 +75,15 @@ def bsc_url():
 def rpc(url, method, *params, retries=6):
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}
     for attempt in range(retries):
-        resp = SESSION.post(url, json=body, timeout=120)
+        resp = safely(SESSION.post, url, json=body, timeout=120)
         if resp.status_code != 429 and resp.status_code < 500:
-            resp.raise_for_status()
+            raise_for_status(resp)
             out = resp.json()
             if "error" in out:
                 raise RuntimeError(f"{method}: {out['error'].get('code')} {out['error'].get('message')}")
             return out["result"]
         time.sleep(2 ** attempt)  # rate limited or upstream error: back off and retry
-    resp.raise_for_status()
+    raise_for_status(resp)
 
 
 def num(value):
