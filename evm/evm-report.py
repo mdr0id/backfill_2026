@@ -16,11 +16,16 @@ latest finalized block):
     contract moving to or from it; and pauses of the tokens it moved
   JSON Lines rows:
     transfer     one row per asset movement in or out of the wallet, with its counterparty;
-                 kind is transfer, mint, burn, sent_to_zero, or withdrawal (beacon chain).
+                 kind is transfer, mint, burn, sent_to_zero, withdrawal (beacon chain), or fee_charge and
+                 fee_refund (a Celo fee paid in a token, taken before the transaction and refunded after).
                  balance_verified is true where the asset's balance change over the window equals
                  the rows found, and symbol_flags lists signs that the token imitates another
                  (non_ascii, imitates_USDC, ...), as address-poisoning tokens do
-    fee          one row per transaction hash: the total fee, its parts, and who paid it
+    fee          one row per transaction hash: the total fee, its parts, and who paid it. fee_token and
+                 fee_token_amount say what was paid in what: the native coin, or on Celo the token a fee
+                 currency charges, with the exact amount its fee_charge less fee_refund rows moved. On Kaia,
+                 fee_payer, fee_payer_ratio, fee_payer_wei, and sender_fee_wei say how a fee payer and
+                 the sender split it, and payer is the fee payer where it paid all of it
     unexplained  a block whose native balance change the rows above do not account for
     admin        one row per admin event: the action, the address it applies to, and who sent it
     status       one row per token moved: whether it is paused, and whether the issuer has
@@ -38,7 +43,8 @@ Token supply report (--supply-tokens), for each token contract given:
 
 Admin events are the ones these contracts use: OpenZeppelin Ownable and Pausable, EIP-1967 proxies,
 USDC (Blacklisted, Pause), USDT (AddedBlackList, Pause), and Paxos tokens such as USDP and PYUSD
-(AddressFrozen, FreezeAddress, FrozenAddressWiped). None of them moves tokens. A contract that logs
+(AddressFrozen, FreezeAddress, FrozenAddressWiped), and Tether's newer contracts such as Avalanche USDt
+(BlockPlaced, BlockReleased). None of them moves tokens. A contract that logs
 OwnershipTransferred without indexing it (USDC's own Ownable) is only caught by the supply report.
 
 Some tokens (USDT, WETH) keep tokens sent to the zero address as that address's balance, so there a
@@ -66,7 +72,17 @@ for those the script also traces every transaction in which the wallet's code em
 and the native reconciliation shows whether anything is still missing. Rebasing tokens (stETH,
 aTokens) change balances without Transfer events and show as reconciliation mismatches, as do USDT
 Issue and Redeem in the wallet report, which only move the USDT owner's own balance. On Celo the
-native token is also an ERC-20, so check Celo runs for transfers counted twice.
+native coin is also an ERC-20 (the CELO token contract, NATIVE_TOKEN): its Transfer events move the
+native balance itself, so they come out as native rows with via log and count toward the native
+reconciliation; native value sent in a call logs no such event.
+
+On Kaia a transaction can name a fee payer, which pays all of its fee or the share its fee ratio sets,
+the sender paying the rest. The eth namespace returns Kaia's own transaction types as legacy
+transactions without their fee payer, so the script also reads each block it examines with
+kaia_getBlockByNumber. A wallet that pays others' fees loses KAIA in blocks where it sent nothing; the
+balance search finds those blocks, as it does for a contract wallet, and the transactions it paid for
+come out as fee rows with discovered_by fee_payer. As there, a rise and an equal fall between two reads
+of the search hide each other, and the native reconciliation shows it.
 
 How much of a fee is burnt depends on each chain's rules, so the burnt part is only computed on
 Ethereum, where the base fee (EIP-1559) and the blob fee (EIP-4844) are burnt. Elsewhere it is null.
@@ -127,6 +143,8 @@ UNFROZEN = "0xc3776b472ebf54114339eec9e4dc924e7ce307a97f5c1ee72b6d474e6e5e8b7c" 
 FREEZE = "0x1aa660498c83ea285bc55e4cfc00afcaa7120798db87b74f3c0d7c6e001bc392"             # Paxos V2 FreezeAddress(address indexed addr)
 UNFREEZE = "0x150465b020dfc06a59269da94ed66db9b65a516cf4fdd5f583b0f12752339bbe"           # Paxos V2 UnfreezeAddress(address indexed addr)
 WIPED = "0xfc5960f1c5a5d2b60f031bf534af053b1bf7d9881989afaeb8b1d164db23aede"              # Paxos FrozenAddressWiped(address indexed addr); the burn is a Transfer to the zero address
+BLOCK_PLACED = "0x406bbf2d8d145125adf1198d2cf8a67c66cc4bb0ab01c37dccd4f7c0aae1e7c7"    # Tether's newer contracts (Avalanche USDt) BlockPlaced(address _user)
+BLOCK_RELEASED = "0x665918c9e02eb2fd85acca3969cb054fc84c138e60ec4af22ab6ef2fd4c93c27"  # BlockReleased(address _user)
 ADMIN_EVENTS = {OWNERSHIP: ("OwnershipTransferred", "ownership_transferred"),
                 ADMIN_CHANGED: ("AdminChanged", "proxy_admin_changed"),
                 UPGRADED: ("Upgraded", "implementation_upgraded"),
@@ -136,22 +154,61 @@ ADMIN_EVENTS = {OWNERSHIP: ("OwnershipTransferred", "ownership_transferred"),
                 ADDED_BLACKLIST: ("AddedBlackList", "blacklisted"), REMOVED_BLACKLIST: ("RemovedBlackList", "unblacklisted"),
                 FROZEN: ("AddressFrozen", "frozen"), UNFROZEN: ("AddressUnfrozen", "unfrozen"),
                 FREEZE: ("FreezeAddress", "frozen"), UNFREEZE: ("UnfreezeAddress", "unfrozen"),
-                WIPED: ("FrozenAddressWiped", "frozen_funds_wiped")}
+                WIPED: ("FrozenAddressWiped", "frozen_funds_wiped"),
+                BLOCK_PLACED: ("BlockPlaced", "blacklisted"), BLOCK_RELEASED: ("BlockReleased", "unblacklisted")}
 PAUSE_EVENTS = [PAUSED, UNPAUSED, PAUSE, UNPAUSE]
 HOLDER_EVENTS = [BLACKLISTED, UNBLACKLISTED, FROZEN, UNFROZEN, FREEZE, UNFREEZE, WIPED]  # holder indexed as topic 1
-# View functions for the issuer's blacklist or freeze flag: isBlacklisted (USDC), isBlackListed (USDT), isFrozen (Paxos)
-HOLDER_FLAGS = ("0xfe575a87", "0xe47d6060", "0xe5839836")
+# View functions for the issuer's blacklist or freeze flag: isBlacklisted (USDC), isBlackListed (USDT), isFrozen (Paxos),
+# isBlocked (Tether's newer contracts, such as Avalanche USDt)
+HOLDER_FLAGS = ("0xfe575a87", "0xe47d6060", "0xe5839836", "0xfbac3951")
 PAUSED_FLAG = "0x5c975abb"  # paused()
 
 ETHEREUM = 1
 CHAINS = {1: ("ethereum", "ETH"), 43114: ("avalanche", "AVAX"), 42220: ("celo", "CELO"), 8217: ("kaia", "KAIA")}
-WRAPPED = {1: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", 43114: "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7"}
+WRAPPED = {1: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", 43114: "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7",
+           8217: "0x19aac5f612f524b754ca7e7c41cbfa2e981a4432"}
+# A native coin that is also an ERC-20: its token contract's Transfer events move the native balance itself.
+NATIVE_TOKEN = {42220: "0x471ece3750da237f93b8e339c536989b8978a438"}  # Celo
+# Chains where a fee payer can pay all or part of another sender's fee.
+FEE_DELEGATION = {8217}  # Kaia
 # Symbols that address-poisoning tokens copy, and the one contract each belongs to.
 KNOWN_TOKENS = {1: {"USDC": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "USDT": "0xdac17f958d2ee523a2206206994597c13d831ec7",
                     "WETH": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", "DAI": "0x6b175474e89094c44da98b954eedeac495271d0f",
-                    "WBTC": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", "EURC": "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c"}}
+                    "WBTC": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", "EURC": "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c"},
+                43114: {"USDC": "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e", "USDT": "0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7",
+                        "WAVAX": "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7"},
+                42220: {"CELO": "0x471ece3750da237f93b8e339c536989b8978a438", "USDC": "0xceba9300f2b948710d2653dd7b07f33a8b32118c",
+                        "USDT": "0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e", "USDM": "0x765de816845861e75a25fca122bb6898b8b1282a"},
+                8217: {"USDT": "0xd077a400968890eacc75cdc901f0356c943e4fdb", "WKLAY": "0x19aac5f612f524b754ca7e7c41cbfa2e981a4432",
+                       "WKAIA": "0x19aac5f612f524b754ca7e7c41cbfa2e981a4432", "KLAY": "native"}}  # Kaia was Klaytn
 WITHDRAWALS_LAST = 10 ** 9  # sort key: withdrawals are applied after a block's transactions
+# Celo charges a fee paid in a fee currency (CIP-64) with a Transfer of the token to this address before the
+# transaction runs, and refunds the unused part with a Transfer back after it.
+FEE_CURRENCY_ACCOUNT = "0x000000000000000000000000000000000ce106a5"
 SESSION = requests.Session()
+
+
+class EndpointError(Exception):
+    """A connection failure, described without the endpoint URL, which holds the token."""
+
+
+class EndpointHTTPError(requests.HTTPError):
+    """An HTTP error status, described without the endpoint URL, which holds the token."""
+
+
+def safely(send, *args, **kwargs):
+    """send(*args, **kwargs), with a connection failure described without the URL."""
+    try:
+        return send(*args, **kwargs)
+    except requests.RequestException as e:
+        raise EndpointError(f"{type(e).__name__} reaching the endpoint") from None  # its message holds the URL
+
+
+def raise_for_status(resp):
+    """raise_for_status(resp), with a message that leaves out the URL."""
+    if resp.status_code >= 400:
+        raise EndpointHTTPError(f"HTTP {resp.status_code} from the endpoint", response=resp)
+
 
 
 # ---------- helpers ----------
@@ -170,15 +227,15 @@ def evm_url():
 def rpc(url, method, *params, retries=6):
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}
     for attempt in range(retries):
-        resp = SESSION.post(url, json=body, timeout=120)
+        resp = safely(SESSION.post, url, json=body, timeout=120)
         if resp.status_code != 429 and resp.status_code < 500:
-            resp.raise_for_status()
+            raise_for_status(resp)
             out = resp.json()
             if "error" in out:
                 raise RpcError(f"{method}: {out['error'].get('code')} {out['error'].get('message')}")
             return out["result"]
         time.sleep(2 ** attempt)  # rate limited or upstream error: back off and retry
-    resp.raise_for_status()
+    raise_for_status(resp)
 
 
 def num(value):
@@ -235,12 +292,14 @@ def unique(pages):
 
 def symbol_flags(symbol, asset, chain_id, native):
     """Signs that a token's symbol imitates another asset's: characters outside printable ASCII (zero-width
-    and hair spaces, look-alike letters), or the symbol of a well-known token on a different contract."""
-    if not symbol:
+    and hair spaces, look-alike letters), or the symbol of a well-known token on a different contract.
+    A token on the chain's KNOWN_TOKENS list is the genuine one and is never flagged (Celo's Tether is USD₮)."""
+    if not symbol or asset in KNOWN_TOKENS.get(chain_id, {}).values():
         return []
     flags = ["non_ascii"] if any(not c.isascii() or not c.isprintable() for c in symbol) else []
-    folded = re.sub(r"[^A-Z0-9]", "", unicodedata.normalize("NFKC", symbol).upper())
-    known = {**KNOWN_TOKENS.get(chain_id, {}), native.upper(): "native"}
+    # Tether's sign reads as T, so a copied USD₮ compares as USDT.
+    folded = re.sub(r"[^A-Z0-9]", "", unicodedata.normalize("NFKC", symbol).upper().replace("₮", "T"))
+    known = {native.upper(): "native", **KNOWN_TOKENS.get(chain_id, {})}  # a chain may list its native token's ERC-20 (Celo)
     if folded in known and known[folded] != asset:
         flags.append(f"imitates_{folded}")
     return flags
@@ -256,6 +315,21 @@ def header(url, n):
 @functools.lru_cache(maxsize=None)
 def transaction(url, tx_hash):
     return rpc(url, "eth_getTransactionByHash", tx_hash)
+
+
+@functools.lru_cache(maxsize=None)
+def fee_payers(url, n):
+    """Kaia: {tx hash: (fee payer, its share of the fee in percent)} for the fee-delegated transactions in block n.
+
+    The eth namespace returns Kaia's own transaction types as legacy transactions without their fee payer, so this
+    reads the block through the kaia namespace. A transaction without a fee ratio leaves the fee payer all of the fee.
+    """
+    found = {}
+    for tx in rpc(url, "kaia_getBlockByNumber", hex(n), True)["transactions"]:
+        payer, ratio = addr(tx.get("feePayer") or ZERO), tx.get("feeRatio")
+        if payer != ZERO:
+            found[tx["hash"]] = (payer, 100 if ratio is None else int(ratio, 16) if isinstance(ratio, str) else int(ratio))
+    return found
 
 
 def head_block(url):
@@ -364,7 +438,7 @@ def wallet_admin_logs(pool, url, wallet, assets, start_b, end_b, chunk):
         {"topics": [HOLDER_EVENTS, w]},                          # blacklisted, frozen, or wiped (USDC, Paxos)
         {"topics": [OWNERSHIP, w]},                              # the wallet handed over ownership
         {"topics": [OWNERSHIP, None, w]},                        # the wallet was made owner
-        {"topics": [[ADDED_BLACKLIST, REMOVED_BLACKLIST]]},      # USDT blacklisted or removed
+        {"topics": [[ADDED_BLACKLIST, REMOVED_BLACKLIST, BLOCK_PLACED, BLOCK_RELEASED]]},  # USDT blacklisted or removed, Tether blocked or released
         *({"address": asset, "topics": [PAUSE_EVENTS]} for asset in assets),
     ], start_b, end_b, chunk)
     kept = []
@@ -614,6 +688,78 @@ def fee_row(tx, receipt, head, base, native, eth_burn):
             "fee_detail": detail}
 
 
+@functools.lru_cache(maxsize=None)
+def fee_token_of(url, currency):
+    """The token a Celo fee currency charges: the token behind an adapter (getAdaptedToken(), used for tokens
+    with fewer than 18 decimals such as USDT and USDC), else the fee currency itself."""
+    try:
+        selector = rpc(url, "web3_sha3", "0x" + b"getAdaptedToken()".hex())[:10]
+    except (RpcError, requests.HTTPError):
+        return currency
+    value = call_uint(url, currency, selector, "latest")
+    return "0x" + format(value, "040x") if value else currency
+
+
+def add_fee_token(url, fee, tx_rows, native):
+    """Adds what the fee was paid in and how much: fee_token, fee_token_symbol, fee_token_amount_base_units,
+    and fee_token_amount.
+
+    A native fee is fee_wei of the native coin. A Celo fee currency charges a token, and the exact amount is the
+    Transfer to FEE_CURRENCY_ACCOUNT before the transaction ran less the refund after it (fee_charge and
+    fee_refund rows). Those Transfers are among the wallet's rows only where the wallet paid the fee, so
+    elsewhere the amount is null; fee_wei is then in the fee currency's own units (18 decimals for an adapter).
+    """
+    currency = fee["fee_detail"]["fee_currency"]
+    if not currency:
+        fee.update(fee_token="native", fee_token_symbol=native,
+                   fee_token_amount_base_units=fee["fee_wei"], fee_token_amount=fee["fee"])
+        return
+    token = fee_token_of(url, addr(currency))
+    moves = [r for r in tx_rows if r.get("kind") in ("fee_charge", "fee_refund") and r["asset"] == token]
+    amount = (sum(int(r["amount_base_units"]) * (1 if r["kind"] == "fee_charge" else -1) for r in moves)
+              if moves else None)
+    symbol, decimals = token_info(url, token)
+    fee.update(fee_token=token, fee_token_symbol=symbol,
+               fee_token_amount_base_units=None if amount is None else str(amount),
+               fee_token_amount=None if amount is None else scaled(amount, decimals))
+
+
+def fee_split(url, chain_id, tx, receipt):
+    """(fee payer, fee ratio, wei the fee payer paid) for a Kaia fee-delegated transaction, else None.
+
+    Kaia charges the gas limit at the effective gas price before the transaction runs and returns the unused gas after
+    it, splitting each by the fee ratio with the fee payer's part rounded down. The fee payer's part of the fee is its
+    part of the charge less its part of the return.
+    """
+    if chain_id not in FEE_DELEGATION:
+        return None
+    found = fee_payers(url, num(tx["blockNumber"])).get(tx["hash"])
+    if not found:
+        return None
+    payer, ratio = found
+    price = num(receipt.get("effectiveGasPrice") or tx.get("gasPrice"))
+    limit, used = num(tx["gas"]), num(receipt["gasUsed"])
+    return payer, ratio, limit * price * ratio // 100 - (limit - used) * price * ratio // 100
+
+
+def paid_by(wallet, sender, fee_wei, split):
+    """The part of fee_wei the wallet paid: as the sender, all of it less any part a Kaia fee payer paid (split, from
+    fee_split()); as the fee payer, its part."""
+    payer, _, payer_wei = split or (None, None, 0)
+    return (fee_wei - payer_wei if sender == wallet else 0) + (payer_wei if payer == wallet else 0)
+
+
+def add_fee_payer(fee, split):
+    """Adds how a Kaia fee payer and the sender split the fee: fee_payer, fee_payer_ratio, fee_payer_wei, and
+    sender_fee_wei, all null where the sender paid it all. payer becomes the fee payer where it paid all of it."""
+    payer, ratio, payer_wei = split or (None, None, None)
+    fee.update(fee_payer=payer, fee_payer_ratio=ratio,
+               fee_payer_wei=None if split is None else str(payer_wei),
+               sender_fee_wei=None if split is None else str(int(fee["fee_wei"]) - payer_wei))
+    if ratio == 100:
+        fee["payer"] = payer
+
+
 def tx_base(chain, tx, receipt, head, how):
     data = tx.get("input") or "0x"
     return {"chain": chain, "tx_hash": tx["hash"], "block_number": num(tx["blockNumber"]),
@@ -714,6 +860,12 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
             for tx in blocks[n]["transactions"]:
                 if tx["hash"] in own_hashes and tx["hash"] not in txs:
                     txs[tx["hash"]] = (tx, "wallet_event")
+        # On Kaia the wallet can pay others' fees as their fee payer, which the eth namespace does not show.
+        if chain_id in FEE_DELEGATION:
+            for n, payers in zip(scope, pool.map(lambda b: fee_payers(url, b), scope)):
+                for tx in blocks[n]["transactions"]:
+                    if tx["hash"] not in txs and payers.get(tx["hash"], (None,))[0] == wallet:
+                        txs[tx["hash"]] = (tx, "fee_payer")
         log_only = sorted({log["transactionHash"] for log in logs} - set(txs))
         for tx in pool.map(lambda h: transaction(url, h), log_only):
             txs[tx["hash"]] = (tx, "token_log")
@@ -732,6 +884,17 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
 
         legs = dict(zip(hashes, pool.map(eth_legs, hashes)))
 
+    # On Celo, CELO moved through its token contract logs a Transfer but shows no native value in the trace:
+    # count those Transfers as native movements, and leave them out of the token rows.
+    native_token = NATIVE_TOKEN.get(chain_id)
+    log_native = defaultdict(list)  # tx hash -> (direction, counterparty, amount, log index)
+    if native_token:
+        for log in logs:
+            if addr(log["address"]) == native_token:
+                for d, _, _, _, _, amount, cp, _ in log_legs(log, wallet, wrapped):
+                    log_native[log["transactionHash"]].append((d, cp, amount, num(log["logIndex"])))
+        logs = [log for log in logs if addr(log["address"]) != native_token]
+
     by_block = defaultdict(list)
     for h, (tx, _) in txs.items():
         by_block[num(tx["blockNumber"])].append(h)
@@ -743,8 +906,10 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
         for h in by_block[n]:
             tx = txs[h][0]
             total += sum(v if d == "in" else -v for d, _, v, *_ in legs[h])
-            if addr(tx["from"]) == wallet and not tx.get("feeCurrency"):
-                total -= fee_parts(tx, receipts[h], header(url, n), eth_burn)["fee_wei"]
+            total += sum(a if d == "in" else -a for d, _, a, _ in log_native[h])
+            if not tx.get("feeCurrency"):
+                fee_wei = fee_parts(tx, receipts[h], header(url, n), eth_burn)["fee_wei"]
+                total -= paid_by(wallet, addr(tx["from"]), fee_wei, fee_split(url, chain_id, tx, receipts[h]))
         return total
 
     # Reconcile the native balance block by block; trace the whole block where the transactions fall short.
@@ -782,6 +947,7 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
             lambda a: (token_paused(url, a, end_b), holder_frozen(url, a, wallet, end_b)), assets)))
 
     rows = []  # (block, position in block, row)
+    splits = {}  # tx hash -> fee_split(), on chains with fee delegation
     for h, (tx, how) in txs.items():
         receipt, n = receipts[h], num(tx["blockNumber"])
         head = header(url, n)
@@ -791,9 +957,16 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
                     "amount": scaled(v, 18), "counterparty": cp, "via": via, "event": None,
                     "log_index": None, "trace_address": path}
                    for d, cp, v, via, path in legs[h]]
+        tx_rows += [{"record": "transfer", **base, "direction": d, "kind": "transfer", "asset": "native",
+                     "standard": "native", "symbol": native, "token_id": None, "amount_base_units": str(a),
+                     "amount": scaled(a, 18), "counterparty": cp, "via": "log", "event": "Transfer",
+                     "log_index": i, "trace_address": None, "token_contract": native_token}
+                    for d, cp, a, i in log_native.get(h, [])]
         for d, kind, asset, standard, token_id, amount, cp, event, log_index in token_by_tx.get(h, []):
             if kind == "burn" and event == "Transfer" and n in sent_to_zero.get(asset, ()):
                 kind = "sent_to_zero"
+            if cp == FEE_CURRENCY_ACCOUNT and tx.get("feeCurrency") and addr(tx["from"]) == wallet:
+                kind = "fee_charge" if d == "out" else "fee_refund"
             symbol, decimals = token_info(url, asset)
             tx_rows.append({"record": "transfer", **base, "direction": d, "kind": kind, "asset": asset,
                             "standard": standard, "symbol": symbol,
@@ -802,11 +975,16 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
                             "amount": scaled(amount, decimals if standard == "erc20" else 0),
                             "counterparty": cp, "via": "log", "event": event,
                             "log_index": log_index, "trace_address": None})
-        # A fee row for every transaction the wallet sent or moved value in, and, for a contract wallet,
-        # every call into it (a Safe's executions, for example), whether or not value moved.
+        # A fee row for every transaction the wallet sent, moved value in, or paid the fee of as a Kaia fee payer,
+        # and, for a contract wallet, every call into it (a Safe's executions, for example), whether or not value moved.
         called = has_code and (how == "wallet_event" or addr(tx.get("to") or "") == wallet)
-        if tx_rows or how == "sent" or called:
-            tx_rows.append(fee_row(tx, receipt, head, base, native, eth_burn))
+        if tx_rows or how in ("sent", "fee_payer") or called:
+            fee = fee_row(tx, receipt, head, base, native, eth_burn)
+            add_fee_token(url, fee, tx_rows, native)
+            if chain_id in FEE_DELEGATION:
+                splits[h] = fee_split(url, chain_id, tx, receipt)
+                add_fee_payer(fee, splits[h])
+            tx_rows.append(fee)
             rows += [(n, num(tx["transactionIndex"]), row) for row in tx_rows]
     for n, blk in blocks.items():
         for w in blk.get("withdrawals") or []:
@@ -849,9 +1027,10 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
                 tally = minted_burned[(row["kind"], row["asset"], row["standard"], row["symbol"])]
                 tally[0] += 1
                 tally[1] += amount
-        elif row["record"] == "fee" and row["payer"] == wallet and not row["fee_detail"]["fee_currency"]:
-            explained[("native", "native", None)] -= int(row["fee_wei"])
-            if row["fee_detail"]["burnt_wei"] is not None:
+        elif row["record"] == "fee" and not row["fee_detail"]["fee_currency"]:
+            paid = paid_by(wallet, row["sender"], int(row["fee_wei"]), splits.get(row["tx_hash"]))
+            explained[("native", "native", None)] -= paid
+            if paid and row["fee_detail"]["burnt_wei"] is not None:
                 burnt += int(row["fee_detail"]["burnt_wei"])
 
     # Reconcile each asset over the window before printing, so each transfer row can say whether its asset reconciled.
@@ -883,6 +1062,12 @@ def report(url, wallet, chain_id, chain, native, wrapped, start_b, end_b, worker
     print(f"# {chain} blocks {start_b}..{end_b}: {sent} sent, {len(logs)} token logs, "
           f"{len(eth_blocks)} other blocks with a native balance change, {len(own)} logs emitted by the wallet, "
           f"{traced} blocks traced", file=sys.stderr)
+    if chain_id in FEE_DELEGATION:
+        helped = sum(1 for h, split in splits.items() if split and addr(txs[h][0]["from"]) == wallet)
+        paid_for = sum(1 for h, split in splits.items()
+                       if split and split[0] == wallet and addr(txs[h][0]["from"]) != wallet)
+        print(f"# fee delegation: a fee payer paid toward {helped} of the wallet's transactions; the wallet paid toward "
+              f"{paid_for} other senders' transactions as their fee payer", file=sys.stderr)
     if has_code and not delegated:
         print("# nonce: not checked (a contract's nonce counts the contracts it creates, not its transactions)",
               file=sys.stderr)
@@ -949,6 +1134,13 @@ def supply_report(url, chain, tokens, wrapped, start_b, end_b, workers, chunk):
             for log in found[token]:
                 event, token_moves = log_moves(log, wrapped)
                 moves[token] += [(log, event, *move) for move in token_moves]
+            # Tether's newer contracts (Avalanche USDt) log Issue or Redeem alongside a Transfer from or to the
+            # zero address for the same movement; Ethereum USDT logs only Issue or Redeem. Count each movement once.
+            paired = {(log["transactionHash"], amount, "mint" if frm == ZERO else "burn")
+                      for log, event, frm, to, _, amount, _ in moves[token] if event == "Transfer" and ZERO in (frm, to)}
+            moves[token] = [m for m in moves[token]
+                            if not (m[1] in ("Issue", "Redeem")
+                                    and (m[0]["transactionHash"], m[5], "mint" if m[1] == "Issue" else "burn") in paired)]
             to_zero = {num(log["blockNumber"]) for log, event, frm, to, _, _, standard in moves[token]
                        if event == "Transfer" and standard == "erc20" and to == ZERO and frm != ZERO}
             sent_to_zero[token] = sent_to_zero_blocks(pool, url, token, to_zero, start_b, end_b) if to_zero else set()
